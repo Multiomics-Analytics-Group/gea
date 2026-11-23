@@ -2080,3 +2080,368 @@ def plot_selected_features(
         raise ValueError(
             f"Unknown annotation type: {annotation_type}"
         )
+
+
+# ── Decoder UMAP focused on a branch of an annotation hierarchy ───────────────
+#
+# Stand-alone functions: they only read GEA outputs and do not change any other
+# function in this module.
+#
+# Hierarchy format (JSON): a nested dictionary {term: {child: {grandchild: {}}}},
+# using the dataset's base annotation names. A term may appear under more than
+# one parent.
+
+_HIERARCHY_BRANCH_COLOURS = ["#2a78d6", "#eb6834", "#1baf7a"]  # reference palette slots 1-3
+_HIERARCHY_OTHER_COLOUR = "#8f8e88"
+_HIERARCHY_BACKGROUND = "#dcdbd6"
+_HIERARCHY_INK, _HIERARCHY_INK_2 = "#0b0b0b", "#52514e"
+
+
+def load_annotation_hierarchy(path):
+    """Load an annotation hierarchy from a JSON file.
+
+    The file holds a nested dictionary {term: {child: {...}}}; leaves map to {}.
+    """
+    import json
+
+    with open(path) as f:
+        hierarchy = json.load(f)
+
+    def check(tree, where):
+        if not isinstance(tree, dict):
+            raise ValueError(
+                f"Invalid hierarchy at {where!r}: expected a dictionary of "
+                "{term: {children}}, got " + type(tree).__name__
+            )
+        for name, children in tree.items():
+            check(children, name)
+
+    check(hierarchy, "top level")
+    return hierarchy
+
+
+def hierarchy_descendants(hierarchy, term):
+    """All terms at or below `term`, each mapped to its branch.
+
+    The branch is the direct child of `term` the descendant falls under (or
+    `term` itself for the term). If `term` appears in several places of the
+    hierarchy, all its occurrences are combined.
+
+    Returns
+    -------
+    dict
+        {descendant term: branch}. Empty if `term` is not in the hierarchy.
+    """
+    occurrences = []
+
+    def find(tree):
+        for name, children in tree.items():
+            if name == term:
+                occurrences.append(children)
+            find(children)
+
+    find(hierarchy)
+
+    if not occurrences:
+        return {}
+
+    branches = {term: term}
+
+    def collect(tree, branch):
+        for name, children in tree.items():
+            branches.setdefault(name, branch)
+            collect(children, branch)
+
+    for children in occurrences:
+        for child, grandchildren in children.items():
+            branches.setdefault(child, child)
+            collect(grandchildren, child)
+
+    return branches
+
+
+def base_annotation_name(annotation, class_names=None):
+    """Map a GEA annotation name back to the base (dataset) term.
+
+    Removes, in this order, a class-specific suffix ("_<class name>") and a
+    binarisation suffix added by gea_pipeline.py: "_presence", count
+    categories ("_3", "_2-4", "_>=5") or quartiles ("_Q1".."_Q4").
+    E.g. "Benzene rings_presence_insoluble" -> "Benzene rings".
+    """
+    name = str(annotation)
+
+    if class_names:
+        suffixes = "|".join(re.escape(f"_{c}") for c in class_names.values())
+        name = re.sub(rf"(?:{suffixes})$", "", name)
+
+    return re.sub(r"_(?:presence|Q[1-4]|>=\d+|\d+-\d+|\d+)$", "", name)
+
+
+def annotation_class(annotation, class_names=None):
+    """Class a class-specific GEA annotation refers to, or None.
+
+    gea_pipeline.py adds class-specific copies of each annotation by appending
+    "_<class name>" (e.g. "H2_presence_soluble": H2 present in a soluble
+    sample). Returns that class name, or None if the annotation is not
+    class-specific.
+    """
+    if annotation is None or not class_names:
+        return None
+    for name in class_names.values():
+        if str(annotation).endswith(f"_{name}"):
+            return name
+    return None
+
+
+def plot_hierarchy_decoder_umap(
+    gea_result,
+    feature_annotations,
+    class_activations,
+    hierarchy,
+    focus_term,
+    class_names=None,
+    accepted_only=True,
+    max_branches=3,
+    n_neighbors=15,
+    min_dist=0.1,
+    seed=42,
+    output_path=None,
+):
+    """UMAP of SAE decoder weights, highlighting features below a hierarchy term.
+
+    Every live SAE feature (active in training) is one point: its decoder row
+    W_dec[f], laid out by UMAP with cosine distance. Features whose best
+    categorical annotation lies at or below `focus_term` are coloured; all other
+    features are grey background.
+
+    Panel A colours the highlighted features by branch: the direct child of
+    `focus_term` their annotation falls under (the largest `max_branches`
+    branches get their own colour, the rest "Other"). The following panels, one
+    per class, colour the same features by their mean activation in that
+    class's samples (log scale, shared colour scale).
+
+    In every panel, the marker shape shows whether the feature's annotation is
+    class-specific (e.g. "H2_presence_soluble": H2 in soluble samples): a
+    circle if not, otherwise one shape per class.
+
+    Parameters
+    ----------
+    gea_result : dict
+        Output of gea_pipeline.py (needs "W_dec" and "frequency_stats_train").
+    feature_annotations : dict
+        Output of build_feature_annotations.
+    class_activations : dict
+        Output of sae_annotation_association.py (sample activations and
+        targets of its evaluated split, e.g. test).
+    hierarchy : dict
+        Nested {term: {child: {...}}} dictionary (see load_annotation_hierarchy).
+    focus_term : str
+        Hierarchy term whose descendants are highlighted.
+    class_names : dict or None
+        {label: name}. Defaults to {0: "class_0", 1: "class_1"}.
+    accepted_only : bool
+        Use each feature's best accepted categorical annotation (as in the
+        other interpretation plots). If False, its best-ranked one.
+
+    Returns
+    -------
+    pd.DataFrame or None
+        One row per live feature: UMAP coordinates, annotation, base term,
+        annotation class (None if not class-specific), whether it is
+        highlighted, its branch, and its mean activation per class. None if no
+        feature lies below `focus_term`.
+    """
+    import umap
+    from matplotlib.colors import LogNorm
+
+    if class_names is None:
+        class_names = {0: "class_0", 1: "class_1"}
+
+    branches = hierarchy_descendants(hierarchy, focus_term)
+    if not branches:
+        import difflib
+
+        all_terms = []
+
+        def collect(tree):
+            for name, children in tree.items():
+                all_terms.append(name)
+                collect(children)
+
+        collect(hierarchy)
+        close = difflib.get_close_matches(focus_term, all_terms, n=5)
+        raise ValueError(
+            f"Focus term {focus_term!r} is not in the hierarchy."
+            + (f" Close matches: {close}" if close else "")
+        )
+
+    # Live features and their decoder rows.
+    W_dec = torch.as_tensor(gea_result["W_dec"]).float().cpu().numpy()
+    frequency = torch.as_tensor(gea_result["frequency_stats_train"]).float().cpu().numpy()
+    live = np.flatnonzero(frequency > 0)
+
+    # Each feature's best categorical annotation, mapped to its base term.
+    best = {}
+    for feature, groups in feature_annotations.items():
+        candidates = sorted(
+            groups.get("categorical", []),
+            key=lambda ann: ann.get("rank", float("inf")),
+        )
+        if accepted_only:
+            candidates = [ann for ann in candidates if ann.get("accepted", False)]
+        if candidates:
+            best[int(feature)] = candidates[0]["annotation"]
+
+    # Mean activation per class over the samples of class_activations.
+    records = list(class_activations["results"].values())
+    activations = np.stack([
+        torch.as_tensor(r["activations"]).float().cpu().numpy().reshape(-1) for r in records
+    ])
+    targets = np.array([int(r["target"]) for r in records])
+    split = class_activations.get("split", "evaluated")
+
+    rows = []
+    for f in live:
+        annotation = best.get(int(f))
+        base = base_annotation_name(annotation, class_names) if annotation else None
+        row = {
+            "feature": int(f),
+            "annotation": annotation,
+            "base_term": base,
+            "annotation_class": annotation_class(annotation, class_names),
+            "highlighted": base in branches,
+            "branch": branches.get(base),
+        }
+        for label, name in class_names.items():
+            mask = targets == label
+            row[f"mean_activation_{name}"] = (
+                float(activations[mask, f].mean()) if mask.any() else np.nan
+            )
+        rows.append(row)
+    table = pd.DataFrame(rows)
+
+    n_highlighted = int(table["highlighted"].sum())
+    if n_highlighted == 0:
+        print(f"No feature has an annotation at or below {focus_term!r}; "
+              "the hierarchy UMAP is not plotted.")
+        return None
+
+    # UMAP of all live decoder rows.
+    xy = umap.UMAP(
+        n_components=2, metric="cosine", n_neighbors=n_neighbors,
+        min_dist=min_dist, random_state=seed,
+    ).fit_transform(W_dec[live])
+    table["umap_1"], table["umap_2"] = xy[:, 0], xy[:, 1]
+
+    focus = table[table["highlighted"]]
+    background = table[~table["highlighted"]]
+
+    n_panels = 1 + len(class_names)
+    fig, axes = plt.subplots(1, n_panels, figsize=(6.4 * n_panels, 6.6), layout="constrained")
+
+    def draw_background(ax):
+        ax.scatter(background["umap_1"], background["umap_2"], s=8,
+                   c=_HIERARCHY_BACKGROUND, linewidths=0, zorder=1)
+        for side in ax.spines.values():
+            side.set_visible(False)
+        ax.set_xticks([])
+        ax.set_yticks([])
+
+    # Marker shape: whether the feature's annotation is class-specific, and for
+    # which class (circle: not class-specific). Same shapes in every panel.
+    class_markers = dict(zip(class_names.values(), ["^", "s", "D", "v", "P"]))
+
+    def marker_groups(df):
+        """(marker, rows) per annotation class present in df."""
+        groups = [("o", df["annotation_class"].isna())]
+        groups += [(class_markers[name], df["annotation_class"] == name) for name in class_markers]
+        return [(marker, mask) for marker, mask in groups if mask.any()]
+
+    # Panel A: branches below the focus term (colour) and annotation class (shape).
+    ax = axes[0]
+    draw_background(ax)
+    counts = focus["branch"].value_counts()
+    coloured = list(counts.index[:max_branches])
+    colour_of = dict(zip(coloured, _HIERARCHY_BRANCH_COLOURS))
+    branch_colour = focus["branch"].map(colour_of).fillna(_HIERARCHY_OTHER_COLOUR)
+
+    for marker, mask in marker_groups(focus):
+        ax.scatter(focus.loc[mask, "umap_1"], focus.loc[mask, "umap_2"], s=40, marker=marker,
+                   c=branch_colour[mask], edgecolors="white", linewidths=0.6, zorder=3)
+
+    branch_handles = []
+    for branch in coloured:
+        n = int((focus["branch"] == branch).sum())
+        text = f"{branch} itself" if branch == focus_term else branch
+        branch_handles.append(plt.Line2D([], [], marker="o", linestyle="", markersize=7,
+                                         color=colour_of[branch], label=f"{text} (n={n})"))
+    other = ~focus["branch"].isin(coloured)
+    if other.any():
+        branch_handles.append(plt.Line2D(
+            [], [], marker="o", linestyle="", markersize=7, color=_HIERARCHY_OTHER_COLOUR,
+            label=f"Other branches ({counts.size - len(coloured)}) (n={int(other.sum())})"))
+
+    shape_handles = [plt.Line2D(
+        [], [], marker="o", linestyle="", markersize=7, markerfacecolor="white",
+        markeredgecolor=_HIERARCHY_INK_2,
+        label=f"Not class-specific (n={int(focus['annotation_class'].isna().sum())})")]
+    for name, marker in class_markers.items():
+        n = int((focus["annotation_class"] == name).sum())
+        shape_handles.append(plt.Line2D(
+            [], [], marker=marker, linestyle="", markersize=7, markerfacecolor="white",
+            markeredgecolor=_HIERARCHY_INK_2, label=f"Only in {name} samples (n={n})"))
+
+    branch_legend = ax.legend(handles=branch_handles, loc="upper left", bbox_to_anchor=(0.0, -0.02),
+                              frameon=False, fontsize=9, title=f"Colour: branch below {focus_term!r}",
+                              title_fontsize=9, alignment="left")
+    ax.add_artist(branch_legend)
+    ax.legend(handles=shape_handles, loc="upper right", bbox_to_anchor=(1.0, -0.02),
+              frameon=False, fontsize=9, title="Shape: annotation class", title_fontsize=9,
+              alignment="left")
+    ax.set_title(f"A  Features below {focus_term!r} (n={n_highlighted})",
+                 fontsize=12, color=_HIERARCHY_INK, loc="left")
+
+    # Class panels: mean activation of the highlighted features, shared scale.
+    columns = [f"mean_activation_{name}" for name in class_names.values()]
+    values = focus[columns].to_numpy().ravel()
+    positive = values[np.isfinite(values) & (values > 0)]
+    if len(positive):
+        vmin, vmax = np.percentile(positive, [5, 95])
+        if vmax <= vmin:
+            vmin, vmax = positive.min(), positive.max() * 1.0001
+    else:
+        vmin, vmax = 1e-6, 1.0
+    norm = LogNorm(vmin=vmin, vmax=vmax)
+    cmap = plt.get_cmap("viridis_r")
+
+    for i, ((label, name), ax) in enumerate(zip(class_names.items(), axes[1:])):
+        draw_background(ax)
+        values_class = np.clip(
+            np.nan_to_num(focus[f"mean_activation_{name}"].to_numpy(), nan=vmin), vmin, vmax
+        )
+        for marker, mask in marker_groups(focus):
+            m = mask.to_numpy()
+            sc = ax.scatter(focus["umap_1"].to_numpy()[m], focus["umap_2"].to_numpy()[m],
+                            c=values_class[m], cmap=cmap, norm=norm, s=40, marker=marker,
+                            edgecolors=_HIERARCHY_INK_2, linewidths=0.3, zorder=2)
+        n_samples = int((targets == label).sum())
+        ax.set_title(f"{chr(ord('B') + i)}  Mean activation in {name} (n={n_samples})",
+                     fontsize=12, color=_HIERARCHY_INK, loc="left")
+
+    cbar = fig.colorbar(sc, ax=list(axes[1:]), orientation="horizontal", fraction=0.05,
+                        pad=0.04, extend="both", aspect=50)
+    cbar.set_label(f"Mean activation over the class's {split} samples "
+                   "(log scale; 5th-95th percentile of the highlighted features)",
+                   fontsize=9, color=_HIERARCHY_INK_2)
+    cbar.ax.tick_params(labelsize=8, colors=_HIERARCHY_INK_2)
+    cbar.outline.set_visible(False)
+
+    fig.suptitle(f"UMAP of SAE decoder weights ({len(live)} live features, cosine distance); "
+                 f"grey: features not below {focus_term!r}",
+                 fontsize=13, color=_HIERARCHY_INK, x=0.01, ha="left")
+
+    if output_path is not None:
+        fig.savefig(output_path, dpi=200, bbox_inches="tight")
+    plt.close(fig)
+
+    return table
