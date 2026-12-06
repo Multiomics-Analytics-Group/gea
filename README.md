@@ -73,7 +73,7 @@ You can install the package for development by cloning this repository and runni
 > We assume you are in the root directory of the cloned repository when running this command. Otherwise, you need to specify the path to the `gea` directory.
 
 ```bash
-pip install -e .
+pip install -e ".[dev]"
 ```
 
 ## Features
