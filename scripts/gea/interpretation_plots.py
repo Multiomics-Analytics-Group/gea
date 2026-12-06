@@ -12,6 +12,8 @@ from gea.results import (
     calculate_feature_metrics,
     select_features,
     plot_selected_features,
+    load_annotation_hierarchy,
+    plot_hierarchy_decoder_umap,
 )
 
 
@@ -166,7 +168,29 @@ def parse_args():
         help="One or more activation thresholds."
     )
 
-    return parser.parse_args()
+    # Hierarchy-focused decoder UMAP (optional)
+    parser.add_argument(
+        "--hierarchy_path",
+        type=str,
+        default=None,
+        help="Optional JSON file with an annotation hierarchy, as a nested dictionary "
+             "{term: {child: {...}}} using the dataset's annotation names. If given, a UMAP of "
+             "the SAE decoder weights is plotted, highlighting the features below --focus_term.",
+    )
+    parser.add_argument(
+        "--focus_term",
+        type=str,
+        default=None,
+        help="Hierarchy term whose descendants are highlighted in the decoder UMAP "
+             "(required with --hierarchy_path).",
+    )
+
+    args = parser.parse_args()
+
+    if args.hierarchy_path is not None and args.focus_term is None:
+        parser.error("--focus_term is required when --hierarchy_path is given.")
+
+    return args
 
 
 def main(args):
@@ -271,6 +295,29 @@ def main(args):
             args.output_dir, "categorical_discriminative_feature_proportions.png"
         ),
     )
+
+    # Decoder UMAP focused on a hierarchy term (only if a hierarchy is given)
+    if args.hierarchy_path is not None:
+        hierarchy = load_annotation_hierarchy(args.hierarchy_path)
+        safe_term = "".join(c if c.isalnum() else "_" for c in args.focus_term).strip("_")
+
+        umap_table = plot_hierarchy_decoder_umap(
+            gea_result=gea_result,
+            feature_annotations=feature_annotations,
+            class_activations=sae_annotation_association,
+            hierarchy=hierarchy,
+            focus_term=args.focus_term,
+            class_names=class_names,
+            output_path=os.path.join(
+                args.output_dir, f"hierarchy_decoder_umap_{safe_term}.png"
+            ),
+        )
+
+        if umap_table is not None:
+            umap_table.to_csv(
+                os.path.join(args.output_dir, f"hierarchy_decoder_umap_{safe_term}.csv"),
+                index=False,
+            )
 
     if args.is_numeric:
         numeric_metrics = calculate_feature_metrics(
