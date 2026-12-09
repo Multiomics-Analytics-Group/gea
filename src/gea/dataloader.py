@@ -9,6 +9,8 @@ import pickle
 import torch
 from torch.utils.data import Dataset
 import numpy as np
+from functools import cached_property
+from pathlib import Path
 
 
 
@@ -261,6 +263,62 @@ class EmbeddingDataset(Dataset):
 
         return {
             "embedding": self.embeddings[idx],
+            "annotation": annotation,
+            "entity": self.entities[idx],
+            "prediction": self.predictions[idx],
+            "target": self.targets[idx],
+        }
+
+class EmbeddingDataset(Dataset):
+    """Load fixed-size embedding vectors from a NumPy NPZ archive.
+
+    The full dataset reads embeddings, annotations, entities, predictions,
+    and targets. These arrays share the same sample order. Molecular
+    descriptors are optional.
+
+    With embeddings_only=True, each sample contains just the "embedding"
+    tensor. Entity IDs are loaded on first access to support grouped splits.
+    Sample indices are identical in both modes.
+    """
+
+    def __init__(self, npz_file, *, embeddings_only=False):
+        self.embeddings_only = embeddings_only
+        self._npz_file = Path(npz_file).absolute() if embeddings_only else npz_file
+
+        with np.load(self._npz_file, allow_pickle=not embeddings_only) as data:
+            self.embeddings = torch.tensor(
+                data["embeddings"],
+                dtype=torch.float32,
+            )
+
+            if not self.embeddings_only:
+                self.annotations = data["annotations"]
+                self.entities = data["entities"]
+                self.predictions = data["prediction"]
+                self.targets = data["target"]
+                self.molecular_descriptors = data.get("molecular_descriptors", [])
+
+    @cached_property
+    def entities(self):
+        # GROVER archives may store SMILES as an object array.
+        with np.load(self._npz_file, allow_pickle=True) as data:
+            return data["entities"]
+
+    def __len__(self):
+        return len(self.embeddings)
+
+    def __getitem__(self, idx):
+        embedding = self.embeddings[idx]
+        if self.embeddings_only:
+            return {"embedding": embedding}
+
+        annotation = {
+            label: torch.tensor(value, dtype=torch.float32)
+            for label, value in self.annotations[idx].items()
+        }
+
+        return {
+            "embedding": embedding,
             "annotation": annotation,
             "entity": self.entities[idx],
             "prediction": self.predictions[idx],

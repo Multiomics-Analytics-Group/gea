@@ -10,7 +10,7 @@ def main(args):
 
     torch.manual_seed(args.seed)
 
-    emb_data = EmbeddingDataset(args.embeddings_path)
+    emb_data = EmbeddingDataset(args.embeddings_path, embeddings_only=True)
     n = len(emb_data)
 
     train_data, val_data, test_data = random_split_dataset(
