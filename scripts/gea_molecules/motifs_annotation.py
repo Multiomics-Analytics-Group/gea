@@ -23,7 +23,7 @@ def main(args):
         embeddings=node_obj["embeddings"],
         annotations=np.array(node_obj["annotations"], dtype=object),
         entities=np.array(node_obj["entities"], dtype=object),
-        prediction=node_obj["prediction"],
+        **node_obj["prediction"],
         target=node_obj["target"],
     )
 
@@ -40,7 +40,7 @@ def main(args):
         embeddings=graph_obj["embeddings"],
         annotations=np.array(graph_obj["annotations"], dtype=object),
         entities=np.array(graph_obj["entities"], dtype=object),
-        prediction=graph_obj["prediction"],
+        **graph_obj["prediction"],
         target=graph_obj["target"],
         molecular_descriptors=np.array(graph_obj["molecular_descriptors"], dtype=object),
     )

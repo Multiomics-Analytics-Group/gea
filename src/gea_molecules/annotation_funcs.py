@@ -117,6 +117,17 @@ def filter_constant_annotations(annotations):
 
     return filtered_annotations, retained_annotations
 
+def _prediction_arrays(embeddings, entities):
+    arrays = {
+        "prediction": np.asarray(
+            [embeddings[smi]["prediction"] for smi in entities]
+        )
+    }
+    for key in ("prediction_atom_ffn", "prediction_bond_ffn"):
+        if any(key in embeddings[smi] for smi in entities):
+            arrays[key] = np.asarray([embeddings[smi][key] for smi in entities])
+    return arrays
+
 def annotate_node_GroverEmbeds(embeddings_path, motif_dict, embedding_key="atom_from_atom"):
 
     embeddings = torch.load(embeddings_path)
@@ -124,7 +135,6 @@ def annotate_node_GroverEmbeds(embeddings_path, motif_dict, embedding_key="atom_
     emb_array = []
     annotations = []
     entities = []
-    predictions = []
     targets = []
 
     for smi, emb_dict in embeddings.items():
@@ -160,7 +170,6 @@ def annotate_node_GroverEmbeds(embeddings_path, motif_dict, embedding_key="atom_
             })
             
             entities.append(smi)
-            predictions.append(emb_dict["prediction"])
             targets.append(emb_dict["target"])
 
     annotations, retained_annotations = filter_constant_annotations(
@@ -171,7 +180,7 @@ def annotate_node_GroverEmbeds(embeddings_path, motif_dict, embedding_key="atom_
         "embeddings": np.concatenate(emb_array, axis=0),
         "annotations": annotations,
         "entities": entities,
-        "prediction": np.array(predictions),
+        "prediction": _prediction_arrays(embeddings, entities),
         "target": np.array(targets),
         "retained_annotations": retained_annotations,
     }
@@ -213,7 +222,6 @@ def annotate_graph_GroverEmbeds(
     emb_array = []
     annotations = []
     entities = []
-    predictions = []
     targets = []
 
     for smi, emb_dict in embeddings.items():
@@ -257,7 +265,6 @@ def annotate_graph_GroverEmbeds(
 
         annotations.append(annotation)
         entities.append(smi)
-        predictions.append(emb_dict["prediction"])
         targets.append(emb_dict["target"])
 
     annotations, retained_annotations = filter_constant_annotations(
@@ -268,7 +275,7 @@ def annotate_graph_GroverEmbeds(
         "embeddings": np.stack(emb_array, axis=0),
         "annotations": annotations,
         "entities": entities,
-        "prediction": np.array(predictions),
+        "prediction": _prediction_arrays(embeddings, entities),
         "target": np.array(targets),
         "molecular_descriptors": [
             name for name in descriptors_mol

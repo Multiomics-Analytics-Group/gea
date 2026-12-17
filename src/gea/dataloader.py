@@ -281,9 +281,10 @@ class EmbeddingDataset(Dataset):
     Sample indices are identical in both modes.
     """
 
-    def __init__(self, npz_file, *, embeddings_only=False):
+    def __init__(self, npz_file, *, prediction_key="prediction", embeddings_only=False):
         self.embeddings_only = embeddings_only
         self._npz_file = Path(npz_file).absolute() if embeddings_only else npz_file
+        self.prediction_key = prediction_key
 
         with np.load(self._npz_file, allow_pickle=not embeddings_only) as data:
             self.embeddings = torch.tensor(
@@ -294,7 +295,7 @@ class EmbeddingDataset(Dataset):
             if not self.embeddings_only:
                 self.annotations = data["annotations"]
                 self.entities = data["entities"]
-                self.predictions = data["prediction"]
+                self.predictions = data[self.prediction_key]
                 self.targets = data["target"]
                 self.molecular_descriptors = data.get("molecular_descriptors", [])
 
