@@ -20,9 +20,7 @@ suppress  z_new_f = (1 − strength) × z_f        strength 1 removes it entirel
 strongly the feature ever fires. Amplification is applied to features of the
 sample's **true** class; suppression to the features of the **opposite** class
 that the sample carries. The combined condition does both in one edit, on
-disjoint feature sets. Because the head is linear, the combined change in the
-logit is the sum of the two separate ones (checked: max discrepancy 7e-05), so
-that panel shows the size of the joint move, not an interaction.
+disjoint feature sets.
 
 **Controls.** For every condition, the control is drawn per sample from the
 features that sample *also* has active, excluding all class-associated
@@ -68,7 +66,7 @@ used to train the SAE.
 
 **Feature selection.** By default, every annotated feature is scored with
 Fisher's exact test (active in correctly classified samples of one class vs the
-other, as in GEA's discriminative feature plot). P-values are
+other). P-values are
 Benjamini-Hochberg adjusted, and the features with adjusted p < `--alpha` are
 kept. Each feature's class is the class it is more often active in. Use
 `--features 1427:1 702:0` (feature:class) to choose by hand.
@@ -77,18 +75,11 @@ kept. Each feature's class is the class it is more often active in. Use
 
 - `active` (default): per sample, the class's features in selection order that
   are actually active in it, so a feature is never switched on in a sample that
-  does not show it. Most samples therefore get fewer than `--top_k`. The per-feature
-  figures use the top `--top_k` of those, which decides only which features go
-  on trial one at a time; the per-sample figure uses **all** of them, since it
-  asks what happens when a sample's evidence is put right. The opposite
-  class's active features are selected the same way and are what suppression
-  removes. `--activity_threshold` chooses between the feature's annotation
+  does not show it. Most samples therefore get fewer than `--top_k`.
+  `--activity_threshold` chooses between the feature's annotation
   threshold (default) and any activation above zero.
 - `class`: the same `--top_k` features of the sample's class, edited in every
-  sample of that class whether or not they are active in it. Nothing is
-  removed in this mode, so `0_active_features.png`,
-  `2_per_feature_remove.png` and `per_sample_features.csv` are not written and
-  `3_per_sample.png` has only its amplification panel.
+  sample of that class whether or not they are active in it.
 
 Other options: `--use_splits` (default `test`; e.g. `val test`), `--strengths`
 (default `0.5 1 2`, in units of each feature's training maximum), `--n_random`
