@@ -298,6 +298,198 @@ def random_feature_sets(
     }
 
 
+def _sae_activations(sae_model, embeddings, device="cpu"):
+    """Feature activations of every sample: z = ReLU(encode(x)), as numpy."""
+    sae_model = sae_model.to(device).eval()
+    x = torch.as_tensor(np.asarray(embeddings), dtype=torch.float32).to(device)
+    with torch.no_grad():
+        z, _ = sae_model(x)
+    return z.cpu().numpy()
+
+
+def select_active_features(
+    sae_model,
+    embeddings,
+    targets,
+    pool,
+    feature_maxima,
+    rows,
+    thresholds=None,
+    top_k=5,
+    device="cpu",
+):
+    """Per sample, the discriminative features of its class that it actually has.
+
+    The class's features are walked in selection order (most discriminative
+    first) and kept only where the sample's own activation is above the
+    feature's threshold, up to `top_k`. A feature that is silent in a sample is
+    skipped and the next one down the list is considered instead, so the
+    intervention only ever amplifies evidence the sample really shows rather
+    than inventing evidence it does not have.
+
+    Samples whose class features are nearly all silent end up with fewer than
+    `top_k`; the set size is whatever the sample supports.
+
+    Parameters
+    ----------
+    pool : dict
+        {class label: [feature ids]}, already ordered most discriminative first.
+    feature_maxima : array (n_latent,)
+        Training maxima, used to normalise activations before comparing them
+        with `thresholds` (the thresholds are on the normalised scale, as in
+        discriminative_feature_table).
+    thresholds : dict or None
+        {feature id: activation threshold}, e.g. the annotation thresholds the
+        features were scored with. None keeps any feature with activation > 0.
+    rows : sequence of int
+        Samples to select features for.
+
+    Returns
+    -------
+    selected : dict
+        {row: [feature ids]}, most discriminative first.
+    table : pd.DataFrame
+        One row per (sample, candidate feature): activation, threshold, whether
+        the feature is active in that sample and whether it was selected.
+    """
+    z = _sae_activations(sae_model, embeddings, device)
+    targets = np.asarray(targets).astype(int).reshape(-1)
+    maxima = torch.as_tensor(feature_maxima).float().reshape(-1).cpu().numpy()
+    thresholds = thresholds or {}
+
+    selected, records = {}, []
+    for row in np.asarray(rows).astype(int):
+        label = int(targets[row])
+        candidates = [int(f) for f in pool.get(label, [])]
+        chosen = []
+
+        for feature_id in candidates:
+            maximum = maxima[feature_id]
+            activation = z[row, feature_id] / maximum if maximum > 0 else 0.0
+            threshold = float(thresholds.get(feature_id, 0.0))
+            active = activation > threshold
+
+            if active and len(chosen) < top_k:
+                chosen.append(feature_id)
+
+            records.append({
+                "row": int(row),
+                "target": label,
+                "feature_id": feature_id,
+                "activation": float(activation),
+                "threshold": threshold,
+                "active": bool(active),
+                "selected": feature_id in chosen,
+            })
+
+        selected[int(row)] = chosen
+
+    return selected, pd.DataFrame(records)
+
+
+def class_feature_activity(
+    sae_model,
+    embeddings,
+    targets,
+    pool,
+    feature_maxima,
+    rows,
+    thresholds=None,
+    device="cpu",
+):
+    """Per sample, every class-associated feature and how strongly it fires.
+
+    Context for per-sample selection: an intervention can only amplify what a
+    sample already shows, so it matters how much of its own class's vocabulary
+    a sample carries — and how much of the opposite class's it carries at the
+    same time, which is evidence pulling the classifier the other way.
+
+    Returns
+    -------
+    pd.DataFrame
+        One row per (sample, class-associated feature): row, target,
+        feature_id, pool_label, `own` (the feature belongs to the sample's true
+        class), `level` (activation as a fraction of the feature's training
+        maximum) and `active`.
+    """
+    z = _sae_activations(sae_model, embeddings, device)
+    targets = np.asarray(targets).astype(int).reshape(-1)
+    maxima = torch.as_tensor(feature_maxima).float().reshape(-1).cpu().numpy()
+    thresholds = thresholds or {}
+
+    records = []
+    for row in np.asarray(rows).astype(int):
+        label = int(targets[row])
+        for pool_label, feature_ids in pool.items():
+            for feature_id in (int(f) for f in feature_ids):
+                maximum = maxima[feature_id]
+                if maximum <= 0:
+                    continue
+                level = z[row, feature_id] / maximum
+                records.append({
+                    "row": int(row),
+                    "target": label,
+                    "feature_id": feature_id,
+                    "pool_label": int(pool_label),
+                    "own": int(pool_label) == label,
+                    "level": float(level),
+                    "active": bool(level > float(thresholds.get(feature_id, 0.0))),
+                })
+
+    return pd.DataFrame(records)
+
+
+def random_active_features(
+    sae_model,
+    embeddings,
+    feature_maxima,
+    sizes,
+    exclude=(),
+    seed=0,
+    device="cpu",
+):
+    """One random set per sample, drawn from the features that sample HAS.
+
+    The control for select_active_features has to go through the same
+    restriction: random features that are also active in the sample, and as
+    many of them as that sample's own selection. Drawing from all live features
+    instead would hand the selected features an advantage, since most random
+    features are silent in any given sample.
+
+    Parameters
+    ----------
+    sizes : dict
+        {row: set size}, e.g. the length of each sample's own selection.
+    exclude : sequence of int
+        Features never to draw, e.g. every class-associated feature, so the
+        control cannot pick up a discriminative feature by chance.
+
+    Returns
+    -------
+    dict
+        {row: [feature ids]}. A sample with too few active features left is
+        omitted.
+    """
+    z = _sae_activations(sae_model, embeddings, device)
+    maxima = torch.as_tensor(feature_maxima).float().reshape(-1).cpu().numpy()
+    live = maxima > 1e-6
+    exclude = np.asarray(list(exclude), dtype=int)
+    rng = np.random.default_rng(seed)
+
+    drawn = {}
+    for row, size in sizes.items():
+        row, size = int(row), int(size)
+        if size <= 0:
+            continue
+        options = np.setdiff1d(np.flatnonzero((z[row] > 0) & live), exclude)
+        if len(options) < size:
+            continue
+        drawn[row] = sorted(
+            int(f) for f in rng.choice(options, size=size, replace=False)
+        )
+    return drawn
+
+
 def feature_intervention(
     sae_model,
     classifier,
@@ -310,6 +502,10 @@ def feature_intervention(
     samples="misclassified",
     target_class=None,
     strengths=(0.5, 1, 2),
+    mode="amplify",
+    sample_features=None,
+    sample_suppress=None,
+    set_name="per_sample",
     predictions=None,
     positive_label=1,
     probability_threshold=0.5,
@@ -354,16 +550,36 @@ def feature_intervention(
     samples : {"misclassified", "correct", "all"}
         Which samples to edit, judged by the classifier on the unedited embeddings.
     target_class : int or None
-        Keep only samples whose true class is this label (e.g. activate
-        soluble-associated features only in truly soluble molecules).
+        Keep only samples whose true class is this label, so that a class's
+        features are activated only in samples that truly belong to it.
     strengths : tuple of float
-        Target activations, in units of each feature's training maximum.
+        How far to edit. Amplifying, these are target activations in units of
+        each feature's training maximum. Suppressing, they are the fraction of
+        the current activation removed (1 silences the feature completely).
+    mode : {"amplify", "suppress"}
+        amplify: raise each feature towards `strength * feature_maxima`, never
+        lowering it. suppress: scale each feature down to `(1 - strength)` of
+        what the sample already shows, never raising it. Suppression is bounded
+        by what is there, so it can only remove evidence a sample really has.
+    sample_features : dict or None
+        {row: [feature ids]}, the features to edit in that sample, e.g. from
+        select_active_features. When given, `features` is ignored and only the
+        rows listed here are edited; the result's "feature_set" column is
+        `set_name`. Rows missing from it, or mapped to an empty list, are skipped.
+    sample_suppress : dict or None
+        {row: [feature ids]} to silence in the SAME edit as `sample_features`,
+        so amplification and removal are applied together and the classifier
+        sees one embedding. The two sets should not overlap.
+    set_name : str
+        Name recorded for a per-sample run, e.g. "random_3" for one draw of the
+        random control.
     predictions : array (N,) or None
         Stored probabilities of `positive_label`. If given, the classifier must
         reproduce them on the unedited embeddings (within `prediction_atol`),
         otherwise a ValueError is raised: the head and embeddings do not match.
     sample_ids : array (N,) or None
-        Identifiers carried into the output (e.g. SMILES). Defaults to row numbers.
+        Identifiers carried into the output, one per row of `embeddings`
+        (the `entities` field of the embeddings file). Defaults to row numbers.
 
     Returns
     -------
@@ -374,8 +590,10 @@ def feature_intervention(
     """
     if samples not in ("misclassified", "correct", "all"):
         raise ValueError("samples must be 'misclassified', 'correct' or 'all'.")
+    if mode not in ("amplify", "suppress"):
+        raise ValueError("mode must be 'amplify' or 'suppress'.")
 
-    feature_sets = _as_feature_sets(features)
+    feature_sets = {} if sample_features is not None else _as_feature_sets(features)
 
     sae_model = sae_model.to(device).eval()
     if hasattr(classifier, "eval"):
@@ -425,6 +643,8 @@ def feature_intervention(
     correct = pred == targets[rows]
 
     keep = np.ones(len(rows), dtype=bool)
+    if sample_features is not None:
+        keep &= np.array([len(sample_features.get(int(r), [])) > 0 for r in rows])
     if samples == "misclassified":
         keep &= ~correct
     elif samples == "correct":
@@ -444,13 +664,70 @@ def feature_intervention(
 
     records = []
 
+    if sample_features is not None:
+        # Each sample has its own features: samples sharing a set are edited
+        # together, so the classifier still runs on batches.
+        groups = {}
+        for i, row in enumerate(rows):
+            key = (tuple(sample_features[int(row)]),
+                   tuple(sample_suppress.get(int(row), ())) if sample_suppress else ())
+            groups.setdefault(key, []).append(i)
+
+        for strength in strengths:
+            x_new = x.clone()
+            edited = [None] * len(rows)
+            with torch.no_grad():
+                for (amplify_ids, suppress_ids), positions in groups.items():
+                    pos = torch.as_tensor(positions, dtype=torch.long, device=device)
+
+                    if amplify_ids:
+                        ids = torch.as_tensor(amplify_ids, dtype=torch.long, device=device)
+                        z_f = z[pos][:, ids]
+                        z_new_f = (torch.maximum(z_f, strength * maxima[ids])
+                                   if mode == "amplify" else (1.0 - strength) * z_f)
+                        x_new[pos] = x_new[pos] + (z_new_f - z_f) @ W_dec[ids]
+
+                    if suppress_ids:
+                        ids = torch.as_tensor(suppress_ids, dtype=torch.long, device=device)
+                        z_f = z[pos][:, ids]
+                        x_new[pos] = x_new[pos] - z_f @ W_dec[ids]
+
+                    for i in positions:
+                        edited[i] = list(amplify_ids) + list(suppress_ids)
+                prob_new = _positive_probability(
+                    classifier, x_new, positive_label).cpu().numpy()
+
+            pred_new = np.where(prob_new >= probability_threshold, positive_label, negative_label)
+            correct_new = pred_new == targets[rows]
+
+            for i, row in enumerate(rows):
+                records.append({
+                    "sample": sample_ids[row],
+                    "row": int(row),
+                    "split": split_of[row],
+                    "feature_set": set_name,
+                    "features": edited[i],
+                    "strength": float(strength),
+                    "target": int(targets[row]),
+                    "prob_original": float(prob[i]),
+                    "prob_new": float(prob_new[i]),
+                    "delta_prob": float(prob_new[i] - prob[i]),
+                    "pred_original": int(pred[i]),
+                    "pred_new": int(pred_new[i]),
+                    "flipped_to_correct": bool(not correct[i] and correct_new[i]),
+                    "flipped_to_wrong": bool(correct[i] and not correct_new[i]),
+                })
+
+        return pd.DataFrame.from_records(records)
+
     for set_name, feature_ids in feature_sets.items():
         feature_ids = torch.as_tensor(feature_ids, dtype=torch.long, device=device)
 
         for strength in strengths:
             with torch.no_grad():
                 z_f = z[:, feature_ids]
-                z_new_f = torch.maximum(z_f, strength * maxima[feature_ids])
+                z_new_f = (torch.maximum(z_f, strength * maxima[feature_ids])
+                           if mode == "amplify" else (1.0 - strength) * z_f)
 
                 x_new = x + (z_new_f - z_f) @ W_dec[feature_ids]
                 prob_new = _positive_probability(classifier, x_new, positive_label).cpu().numpy()
