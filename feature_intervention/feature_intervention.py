@@ -155,7 +155,7 @@ def main(args):
         use_splits=tuple(args.use_splits),
         positive_label=args.positive_label,
         probability_threshold=args.probability_threshold,
-        predictions=None if args.no_prediction_check else data["prediction"],
+        predictions=None if args.no_prediction_check else data[args.prediction_key],
         prediction_atol=args.prediction_atol,
         sample_ids=data["entities"] if "entities" in data.files else None,
         device=device,
@@ -257,6 +257,7 @@ if __name__ == "__main__":
                         help="Skip the check that the classifier reproduces the stored predictions.")
     parser.add_argument("--prediction_atol", type=float, default=1e-4,
                         help="Allowed difference between recomputed and stored predictions (default: 1e-4).")
+    parser.add_argument("--prediction_key", default="prediction")
 
     # Feature selection
     parser.add_argument("--features", nargs="+", default=None, metavar="FEATURE:LABEL",

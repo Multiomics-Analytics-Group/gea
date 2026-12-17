@@ -95,6 +95,13 @@ def main(args):
 
     print("Saving updated annotations in:", args.embeddings_path)
 
+    with np.load(args.embeddings_path, allow_pickle=True) as archive:
+        head_predictions = {
+            key: archive[key]
+            for key in ("prediction_atom_ffn", "prediction_bond_ffn")
+            if key in archive.files
+        }
+
     np.savez_compressed(
         args.embeddings_path,
         embeddings=emb_data.embeddings,
@@ -102,6 +109,7 @@ def main(args):
         entities=emb_data.entities,
         prediction=emb_data.predictions,
         target=emb_data.targets,
+        **head_predictions
     )
 
     if args.is_numeric:
@@ -177,13 +185,29 @@ def main(args):
 
     print("Computing feature maxima from training data...")
 
+    embeddings_only = EmbeddingDataset(args.embeddings_path, embeddings_only=True)
+
+    train_maxima_loader = DataLoader(
+        Subset(embeddings_only, train_indices),
+        batch_size=args.batch_size,
+        shuffle=False,
+        num_workers=args.num_workers,
+    )
+
+    test_maxima_loader = DataLoader(
+        Subset(embeddings_only, splits["test"]),
+        batch_size=args.batch_size,
+        shuffle=False,
+        num_workers=args.num_workers,
+    )
+
     (
         max_features_train,
         frequency_stats_train,
         mean_active_activation_train,
     ) = compute_feature_maxima(
         sae_model=sae_graph,
-        data_loader=train_loader,
+        data_loader=train_maxima_loader,
         device=device,
     )
 
@@ -237,7 +261,7 @@ def main(args):
         frequency_stats_test,
         mean_active_activation_test
     ) = compute_feature_maxima(sae_model = sae_graph, 
-                               data_loader = test_loader,
+                               data_loader = test_maxima_loader,
                                device = device)
 
     results = {"f1_scores_concepts": f1_scores_concepts, 

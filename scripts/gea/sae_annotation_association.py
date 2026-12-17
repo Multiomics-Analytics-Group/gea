@@ -342,7 +342,7 @@ def main(args):
     ) else "cpu"
 
     print("Loading dataset...")
-    dataset = EmbeddingDataset(args.embeddings_path)
+    dataset = EmbeddingDataset(args.embeddings_path, prediction_key=args.prediction_key)
 
     splits = torch.load(args.splits_path, 
                         map_location="cpu",
@@ -356,13 +356,6 @@ def main(args):
 
     train_indices = splits["train"]
     evaluation_indices = splits[args.split]
-
-    train_loader = DataLoader(
-        Subset(dataset, train_indices),
-        batch_size=args.batch_size,
-        shuffle=False,
-        num_workers=args.num_workers,
-    )
 
     evaluation_loader = DataLoader(
         Subset(dataset, evaluation_indices),
@@ -402,6 +395,17 @@ def main(args):
         print(f"Loaded training feature maxima from {maxima_path}")
 
     else:
+        
+        train_loader = DataLoader(
+            Subset(
+                EmbeddingDataset(args.embeddings_path, embeddings_only=True),
+                train_indices,
+            ),
+            batch_size=args.batch_size,
+            shuffle=False,
+            num_workers=args.num_workers,
+        )
+
         train_feature_maxima, _, _ = (
             compute_feature_maxima(
                 sae_model=sae,
@@ -526,6 +530,13 @@ if __name__ == "__main__":
     parser.add_argument("--splits_path", required=True)
     parser.add_argument("--checkpoint_path", required=True)
     parser.add_argument("--sae_annotation_association_path", default="sae_annotation_association_results.pt")
+
+    parser.add_argument(
+        "--prediction_key",
+        choices=("prediction", "prediction_atom_ffn", "prediction_bond_ffn"),
+        default="prediction",
+    )
+
 
     parser.add_argument(
         "--maxima_path",
