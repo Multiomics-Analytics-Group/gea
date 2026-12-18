@@ -8,7 +8,7 @@ torch, scipy and statsmodels (plus a trained SAE from the GEA workflow).
 import numpy as np
 import pandas as pd
 import torch
-from scipy.stats import fisher_exact
+from scipy.stats import binomtest, fisher_exact
 from statsmodels.stats.multitest import multipletests
 
 # ── Feature intervention ───────────────────────────────────────────────────────
@@ -754,3 +754,116 @@ def feature_intervention(
                 })
 
     return pd.DataFrame.from_records(records)
+
+
+# ── Comparing interventions ───────────────────────────────────────────────────
+
+def correct_class_probability(results):
+    """Probability the classifier gives the sample's true class, after the edit."""
+    return np.where(results["target"] == 1, results["prob_new"], 1 - results["prob_new"])
+
+
+def condition_by_sample(results, condition, strength):
+    """One probability of the correct class per sample, for a condition.
+
+    A control drawn many times contributes the mean over its draws, so every
+    condition has exactly one value per sample and the conditions can be
+    compared pair by pair.
+    """
+    d = results[(results["condition"] == condition)
+                & np.isclose(results["strength"], strength)].copy()
+    if d.empty:
+        return pd.DataFrame(columns=["p_after"], dtype=float)
+    d["p_after"] = correct_class_probability(d)
+    return d.groupby("row")[["p_after"]].mean()
+
+
+def _mcnemar_greater(flipped_a, flipped_b):
+    """One-sided exact McNemar test: does A flip samples that B does not?
+
+    Only the samples the two conditions disagree on carry information, so the
+    test counts those and asks whether the disagreements fall A's way more
+    often than a coin toss would give. Exact rather than chi-square, because
+    the number of disagreements is usually small.
+    """
+    only_a = int(np.sum(flipped_a & ~flipped_b))
+    only_b = int(np.sum(flipped_b & ~flipped_a))
+    if only_a + only_b == 0:
+        return only_a, only_b, np.nan
+    p = float(binomtest(only_a, only_a + only_b, 0.5, alternative="greater").pvalue)
+    return only_a, only_b, p
+
+
+def compare_interventions(results, combined, singles, flip_threshold=0.5,
+                          class_column="class", alpha=0.05):
+    """Test whether a combined intervention flips more samples than each part.
+
+    The test is McNemar's, exact and one-sided: whether the sample ended up on
+    the correct side, which is the flip itself. It is paired, because the same
+    samples are measured under both conditions: a sample that already sat near
+    the decision boundary is easy for either intervention, and an unpaired test
+    would weigh that spread between samples against the difference within them.
+    Only the samples the two conditions disagree on carry information, so those
+    are what it counts. Exact rather than chi-square, because the number of
+    disagreements is usually small; one-sided, because the question is whether
+    the combined intervention does *more*, not whether it differs.
+
+    p-values are Holm-adjusted over the comparisons within a class, keeping
+    each class separate from the pooled rows so that a class does not borrow
+    strength from the pool.
+
+    results : DataFrame
+        The intervention table: "condition", "strength", "row", "target",
+        "prob_new", "flipped_to_correct" and a class column.
+    combined : (label, condition, strength)
+        The intervention that joins the others.
+    singles : list of (label, condition, strength)
+        The interventions it is compared against, one at a time.
+    flip_threshold : float
+        Probability of the correct class above which a sample counts as
+        flipped, for McNemar. Since every sample here started misclassified,
+        this is the classifier's own decision boundary.
+
+    Returns one row per class and comparison, plus an "all classes" row.
+    `n_pairs` counts only the samples both conditions were run on: a sample
+    with no feature to edit under one of them cannot be paired.
+    """
+    by_row = {label: condition_by_sample(results, condition, strength)
+              for label, condition, strength in [combined] + list(singles)}
+    classes = results.drop_duplicates("row").set_index("row")[class_column]
+
+    combined_label = combined[0]
+    ref = by_row[combined_label]
+    records = []
+    for single_label, _, _ in singles:
+        other = by_row[single_label]
+        shared = ref.index.intersection(other.index)
+        for group in list(pd.unique(classes.loc[shared])) + ["all classes"]:
+            rows = (shared if group == "all classes"
+                    else shared[classes.loc[shared] == group])
+            a, b = ref.loc[rows], other.loc[rows]
+            diff = (a["p_after"] - b["p_after"]).to_numpy()
+            only_a, only_b, p_mcnemar = _mcnemar_greater(
+                (a["p_after"] >= flip_threshold).to_numpy(),
+                (b["p_after"] >= flip_threshold).to_numpy())
+            records.append({
+                "class": group,
+                "comparison": f"{combined_label} vs {single_label}",
+                "n_pairs": len(rows),
+                "median_probability_gain": float(np.median(diff)) if len(diff) else np.nan,
+                "flipped_combined_only": only_a,
+                "flipped_single_only": only_b,
+                "mcnemar_p": p_mcnemar,
+            })
+
+    table = pd.DataFrame.from_records(records)
+    if table.empty:
+        return table
+
+    table["mcnemar_p_adj"] = np.nan
+    for _, part in table.groupby("class"):
+        usable = part["mcnemar_p"].notna()
+        if usable.any():
+            table.loc[part.index[usable], "mcnemar_p_adj"] = multipletests(
+                part.loc[usable, "mcnemar_p"], alpha=alpha, method="holm")[1]
+    return table
