@@ -29,11 +29,89 @@ _INTERVENTION_COLOURS = {
     "selected": "#2a78d6",   # reference palette slot 1 (blue)
     "wrong": "#eb6834",      # reference palette slot 2 (orange)
     "random": "#a9a8a2",     # neutral grey: context, not a series
-    "both": "#00a888",       # reference palette slot 3 (aqua), for the combined edit
+    "both": "#c2255c",       # crimson, for the combined edit
     "ink": "#0b0b0b",
     "ink_2": "#52514e",
     "grid": "#e4e3df",
 }
+
+# {class name: colour}. Empty by default, which keeps the role colouring above:
+# own-class features blue, opposite-class features orange, everywhere. When it
+# is filled in, a mark instead takes the colour of the class whose features it
+# edits, and the legends name those classes.
+_CLASS_COLOURS = {}
+
+
+def set_class_colours(colours):
+    """Colour marks by the class of the features they edit, not by their role.
+
+    colours : dict or None
+        {class name: colour}, using the names from --class_names. None or an
+        empty mapping restores the default own/opposite colouring.
+    """
+    _CLASS_COLOURS.clear()
+    if colours:
+        _CLASS_COLOURS.update({str(k): str(v) for k, v in colours.items()})
+
+
+def set_intervention_colours(**colours):
+    """Override any of the palette slots (selected, wrong, random, both, ...)."""
+    unknown = set(colours) - set(_INTERVENTION_COLOURS)
+    if unknown:
+        raise ValueError(f"Unknown colour slot(s): {sorted(unknown)}. "
+                         f"Known: {sorted(_INTERVENTION_COLOURS)}")
+    _INTERVENTION_COLOURS.update({k: str(v) for k, v in colours.items() if v})
+
+
+def _other_class(class_name):
+    """The other of the two class names, for a mark that edits the opposite class."""
+    others = [n for n in _CLASS_COLOURS if n != class_name]
+    return others[0] if len(others) == 1 else class_name
+
+
+def _mark_colour(class_name, opposite, default):
+    """Colour of a mark editing `class_name`'s features (or the opposite class's)."""
+    if not _CLASS_COLOURS:
+        return default
+    name = _other_class(class_name) if opposite else class_name
+    return _CLASS_COLOURS.get(name, default)
+
+
+def _legend_entries(classes, role, default, fallback_label):
+    """Legend entries for one per-sample panel: the classes it moved, or its role.
+
+    Returns [(label, colour)]. Without class colours this is the panel's own
+    title and colour, which is what the figure showed before.
+    """
+    if not _CLASS_COLOURS or role not in ("own", "opposite"):
+        return [(fallback_label, default)]
+    names = dict.fromkeys(
+        _other_class(cls) if role == "opposite" else cls for cls in classes)
+    return [(f"{name} features", _CLASS_COLOURS.get(name, default)) for name in names]
+
+
+def _readable_ink(background):
+    """Black or white, whichever reads on `background` (WCAG relative luminance)."""
+    rgb = [int(background.lstrip("#")[i:i + 2], 16) / 255 for i in (0, 2, 4)]
+    lin = [v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4 for v in rgb]
+    luminance = 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
+    # Contrast against white vs against black; pick the better one.
+    return "#ffffff" if (luminance + 0.05) < 0.1791 else _INTERVENTION_COLOURS["ink"]
+
+
+def _save(fig, output_path, dpi=300):
+    """Save the figure, and alongside it an Inkscape-editable SVG.
+
+    Text is kept as text in the SVG (svg.fonttype "none") so labels stay
+    selectable and editable rather than being converted to outlines.
+    """
+    if output_path is None:
+        return
+    fig.savefig(output_path, dpi=dpi, bbox_inches="tight")
+    stem, _, ext = str(output_path).rpartition(".")
+    if ext.lower() != "svg":
+        with plt.rc_context({"svg.fonttype": "none"}):
+            fig.savefig(f"{stem}.svg", bbox_inches="tight")
 
 
 def _style_intervention_axes(ax, grid_axis="y"):
@@ -56,12 +134,17 @@ def _percent_axis(axis):
     axis.set_major_formatter(plt.FuncFormatter(lambda v, _: f"{v:.0%}"))
 
 
+_VIOLIN_ALPHA = 0.28             # pale enough for the mean marker to read over it
+_MEAN_MARKER = dict(marker="s", markersize=5, linestyle="")  # compact: stays clear of the row labels
+
+
 def _draw_violin(ax, values, position, colour, width=0.85):
     """Horizontal violin of the random draws, as a background shape on one row.
 
     Flip rates are bounded fractions, so the kernel density is clipped to
     [0, 1]: no part of the shape suggests impossible values. Draws that are
     all identical have no density to estimate and are drawn as a short bar.
+    A dark square marks the mean of the draws.
     """
     values = np.asarray(values, dtype=float)
     values = values[np.isfinite(values)]
@@ -70,25 +153,28 @@ def _draw_violin(ax, values, position, colour, width=0.85):
 
     if np.ptp(values) == 0:
         ax.hlines(position, values[0] - 0.004, values[0] + 0.004,
-                  color=colour, alpha=0.55, linewidth=6, zorder=0)
-        return
+                  color=colour, alpha=_VIOLIN_ALPHA + 0.1, linewidth=6, zorder=0)
+    else:
+        try:
+            parts = ax.violinplot([values], positions=[position], widths=width,
+                                  showextrema=False, showmedians=False,
+                                  orientation="horizontal")
+        except TypeError:        # matplotlib < 3.10
+            parts = ax.violinplot([values], positions=[position], widths=width,
+                                  showextrema=False, showmedians=False, vert=False)
 
-    try:
-        parts = ax.violinplot([values], positions=[position], widths=width,
-                              showextrema=False, showmedians=False,
-                              orientation="horizontal")
-    except TypeError:            # matplotlib < 3.10
-        parts = ax.violinplot([values], positions=[position], widths=width,
-                              showextrema=False, showmedians=False, vert=False)
+        clip = Rectangle((0, position - width), 1, 2 * width,
+                         transform=ax.transData)
+        for body in parts["bodies"]:
+            body.set_facecolor(colour)
+            body.set_edgecolor("none")
+            body.set_alpha(_VIOLIN_ALPHA)
+            body.set_zorder(0)
+            body.set_clip_path(clip)
 
-    clip = Rectangle((0, position - width), 1, 2 * width,
-                     transform=ax.transData)
-    for body in parts["bodies"]:
-        body.set_facecolor(colour)
-        body.set_edgecolor("none")
-        body.set_alpha(0.45)
-        body.set_zorder(0)
-        body.set_clip_path(clip)
+    # Above the row's own bar, so the mean stays visible where the two meet.
+    ax.plot(values.mean(), position, color=_INTERVENTION_COLOURS["ink_2"],
+            zorder=2.5, **_MEAN_MARKER)
 
 
 def _feature_block(results, condition, random_condition, strengths=None,
@@ -160,8 +246,11 @@ def _feature_block(results, condition, random_condition, strengths=None,
 
 
 def _draw_feature_panel(ax, results, rows, strength, condition, random_condition,
-                        colour, y_top, title=None):
-    """One panel: a mark per row at its flip rate, over the matched control."""
+                        colours, y_top, title=None):
+    """One panel: a mark per row at its flip rate, over the matched control.
+
+    colours : sequence aligned with `rows`, one colour per row.
+    """
     c = _INTERVENTION_COLOURS
     y = np.arange(len(rows))
     d = results[np.isclose(results["strength"], strength)]
@@ -174,7 +263,7 @@ def _draw_feature_panel(ax, results, rows, strength, condition, random_condition
     rnd_all = d[d["condition"] == random_condition]
     n_draws = 0
 
-    for yi, (feature, cls) in zip(y, zip(rows["feature_set"], rows["class"])):
+    for yi, (feature, cls), colour in zip(y, zip(rows["feature_set"], rows["class"]), colours):
         if (feature, cls) in tested_on.index:
             matched = rnd_all[rnd_all["row"].isin(tested_on.loc[(feature, cls)])]
             draws = matched.groupby("feature_set")["flipped_to_correct"].mean()
@@ -189,10 +278,6 @@ def _draw_feature_panel(ax, results, rows, strength, condition, random_condition
             # Slightly above the row, to clear the random-draw violin.
             ax.annotate(f"{int(round(v * n))}/{int(n)}", (v, yi), textcoords="offset points",
                         xytext=(7, 7), va="center", fontsize=8.5, color=c["ink"])
-
-    classes = rows["class"].to_numpy()
-    for yi in np.flatnonzero(classes[1:] != classes[:-1]):
-        ax.axhline(yi + 0.5, color=c["grid"], linewidth=1)
 
     if title:
         ax.set_title(title, fontsize=11, color=c["ink"], loc="left")
@@ -267,34 +352,71 @@ def plot_intervention_per_feature(results, strengths=None, sort_strength=1.0,
                              sharey=True, squeeze=False)
     axes = axes[0]
 
+    # A row's mark takes the colour of the class whose feature it edits: the
+    # sample's own class when amplifying, the other one when removing.
+    row_colours = [_mark_colour(cls, suppression, colour) for cls in rows["class"]]
+
     n_draws = 0
     for ax, strength in zip(axes, strengths):
         n_draws = max(n_draws, _draw_feature_panel(
             ax, block_results, rows, strength, condition, random_condition,
-            colour, y_top, title=unit(strength)))
+            row_colours, y_top, title=unit(strength)))
     axes[0].set_yticks(np.arange(len(rows)), labels, fontsize=9, color=c["ink"])
 
     handles = [
-        Patch(facecolor=c["random"], alpha=0.45, linewidth=0,
+        Patch(facecolor=c["random"], alpha=_VIOLIN_ALPHA, linewidth=0,
               label=f"Random feature ({n_draws} draws)"),
-        plt.Line2D([], [], color=colour, marker="o", linestyle="", markersize=8,
-                   label=mark_label),
+        plt.Line2D([], [], color=c["ink_2"], label="Random mean", **_MEAN_MARKER),
     ]
+    if _CLASS_COLOURS:
+        # Name the classes instead of the role; the panel titles say which way
+        # the edit goes.
+        for name in dict.fromkeys(
+                _other_class(cls) if suppression else cls for cls in rows["class"]):
+            handles.append(plt.Line2D(
+                [], [], color=_CLASS_COLOURS.get(name, colour), marker="o",
+                linestyle="", markersize=8, label=f"{name} feature {verb.lower()}"))
+    else:
+        handles.append(plt.Line2D([], [], color=colour, marker="o", linestyle="",
+                                  markersize=8, label=mark_label))
     fig.supxlabel("Misclassified samples the feature was tested on, flipped to correct",
                   fontsize=9, color=c["ink_2"], y=0.46 / height)
-    fig.legend(handles=handles, loc="lower center", ncol=2, frameon=False, fontsize=9,
-               bbox_to_anchor=(0.5, 0.0))
+    fig.legend(handles=handles, loc="lower center", ncol=len(handles), frameon=False,
+               fontsize=9, bbox_to_anchor=(0.5, 0.0))
     fig.subplots_adjust(left=label_w / width, right=0.99,
                         bottom=0.78 / height, top=1 - 0.45 / height)
 
-    if output_path is not None:
-        fig.savefig(output_path, dpi=200, bbox_inches="tight")
+    _save(fig, output_path)
     plt.close(fig)
     return fig
 
 
+def _samples_at_both_ends(order, max_per_class):
+    """Per class, keep only the samples at the two ends of the starting probability.
+
+    Half of the budget goes to the samples the classifier is most wrong about
+    and half to the ones it is closest to getting right, so a large dataset
+    still fits on one page and shows both the hard and the near-miss end. A
+    class with no more samples than the budget is kept whole, in the order it
+    came in; a truncated class is reordered by starting probability, so its
+    rows read as one gradient.
+
+    Returns the kept rows and {class: how many samples it had}.
+    """
+    kept, totals = [], {}
+    for cls in pd.unique(order["class"]):
+        block = order[order["class"] == cls]
+        totals[cls] = len(block)
+        if max_per_class and len(block) > max_per_class:
+            block = block.sort_values("p_before")
+            worst = max_per_class - max_per_class // 2
+            block = pd.concat([block.iloc[:worst], block.iloc[len(block) - (max_per_class - worst):]])
+        kept.append(block)
+    return pd.concat(kept), totals
+
+
 def plot_intervention_per_sample(results, strength=1.0, panels=None, row_order=None,
-                                 output_path=None):
+                                 max_samples_per_class=10, output_path=None):
     """Each misclassified sample's probability of its correct class: before,
     after a random feature set (mean over draws), and after the intervention.
 
@@ -307,6 +429,11 @@ def plot_intervention_per_sample(results, strength=1.0, panels=None, row_order=N
         The row order to use, as returned by plot_class_feature_activity, so
         the two figures can be read side by side. Rows missing from the
         results are skipped. None sorts by starting probability.
+    max_samples_per_class : int or None
+        Most rows to show per true class (default 10). Beyond that, half the
+        rows go to the samples with the lowest probability of the correct
+        class and half to the ones nearest the decision boundary, and that
+        class is ordered by probability. None or 0 shows every sample.
     """
     c = _INTERVENTION_COLOURS
     cond = INTERVENTION_CONDITIONS
@@ -340,6 +467,7 @@ def plot_intervention_per_sample(results, strength=1.0, panels=None, row_order=N
         order = first.loc[keep, ["class", "p_before"]]
     else:
         order = first[["class", "p_before"]].sort_values(["class", "p_before"])
+    order, class_totals = _samples_at_both_ends(order, max_samples_per_class)
     rows = order.index.to_numpy()
     y = np.arange(len(rows))
     classes = order["class"].to_numpy()
@@ -351,19 +479,34 @@ def plot_intervention_per_sample(results, strength=1.0, panels=None, row_order=N
     for ax, panel, (sel, rnd, draws) in zip(axes[0], panels, frames):
         n_draws = max(n_draws, draws)
         colour = c[panel.get("colour", "selected")]
+        # "own": the panel edits each sample's own-class features; "opposite":
+        # the other class's. With class colours set, a row then takes the colour
+        # of the class whose features this panel moved.
+        role = panel.get("class_role")
+        if _CLASS_COLOURS and role in ("own", "opposite"):
+            row_colours = [_mark_colour(cls, role == "opposite", colour) for cls in classes]
+        else:
+            row_colours = [colour] * len(rows)
+
         m = sel.reindex(rows)
         m["p_random"] = rnd.mean().reindex(rows)
 
         ax.axvline(0.5, color=c["ink_2"], linewidth=1, linestyle=(0, (4, 3)))
 
-        ax.hlines(y, m["p_before"], m["p_after"], color=colour, linewidth=1.5, alpha=0.6)
+        ax.hlines(y, m["p_before"], m["p_after"], color=row_colours, linewidth=1.5, alpha=0.6)
         ax.plot(m["p_before"], y, "o", markersize=8, markerfacecolor="white",
                 markeredgecolor=c["ink_2"], markeredgewidth=1.5, label="Before")
         if m["p_random"].notna().any():
-            ax.plot(m["p_random"], y, "o", markersize=8, color=c["random"],
-                    label=f"Random feature set (mean of {draws} draws)")
-        ax.plot(m["p_after"], y, "o", markersize=8, color=colour,
-                label=panel.get("title", "After"))
+            # A square, as in the per-feature figures: it reads as a mean and
+            # not as another "after" dot.
+            ax.plot(m["p_random"], y, color=c["ink_2"], zorder=2,
+                    label=f"Random feature set (mean of {draws} draws)",
+                    **_MEAN_MARKER)
+        ax.scatter(m["p_after"], y, s=64, c=row_colours, linewidths=0, zorder=3,
+                   clip_on=False)
+        for name, hex_colour in _legend_entries(classes, role, colour,
+                                                panel.get("title", "After")):
+            ax.plot([], [], "o", markersize=8, color=hex_colour, label=name)
         for line in ax.lines:
             line.set_clip_on(False)  # keep markers at 0% / 100% whole
 
@@ -381,23 +524,167 @@ def plot_intervention_per_sample(results, strength=1.0, panels=None, row_order=N
     ax = axes[0, 0]
     for cls in pd.unique(classes):
         block = np.flatnonzero(classes == cls)
-        ax.text(-0.02, block.mean(), f"truly {cls}\n(n={len(block)})", ha="right",
+        total = class_totals[cls]
+        count = (f"n={total}" if len(block) == total
+                 else f"{len(block)} of {total}, both ends")
+        ax.text(-0.02, block.mean(), f"truly {cls}\n({count})", ha="right",
                 va="center", fontsize=9, color=c["ink"], transform=ax.get_yaxis_transform())
-        for panel_ax in axes[0]:
-            if block.min() > 0:
-                panel_ax.axhline(block.min() - 0.5, color=c["grid"], linewidth=1)
 
     handles = {}
     for panel_ax in axes[0]:
         for h, l in zip(*panel_ax.get_legend_handles_labels()):
             handles.setdefault(l, h)
     fh = 0.28 * len(rows) + 2.0
-    fig.legend(list(handles.values()), list(handles), loc="lower center", ncol=3,
-               frameon=False, fontsize=9, bbox_to_anchor=(0.5, 0.0))
+    fig.legend(list(handles.values()), list(handles), loc="lower center",
+               ncol=min(4, len(handles)), frameon=False, fontsize=9,
+               bbox_to_anchor=(0.5, 0.0))
     fig.tight_layout(rect=(0, 0.42 / fh, 1, 1))
 
-    if output_path is not None:
-        fig.savefig(output_path, dpi=200, bbox_inches="tight")
+    _save(fig, output_path)
+    plt.close(fig)
+    return fig
+
+
+def _p_stars(p):
+    if p is None or not np.isfinite(p):
+        return "n/a"
+    for cut, stars in ((0.001, "***"), (0.01, "**"), (0.05, "*")):
+        if p < cut:
+            return f"{stars} p={p:.1g}"
+    return f"ns p={p:.2g}"
+
+
+POOLED = "all classes"
+
+
+def plot_intervention_distribution(results, boxes, tests=None, combined_label=None,
+                                   flip_threshold=0.5, output_path=None):
+    """Every misclassified sample's outcome per intervention, as a boxplot.
+
+    The per-sample figure shows each sample's own line, which answers "did this
+    one move" but not "how much does this intervention move samples in
+    general". This one collapses every class into one distribution per
+    intervention, so the interventions can be read against each other at a
+    glance. The dashed line is the decision boundary: the dots above it are the
+    samples that ended up classified correctly.
+
+    A box holds both classes, so it cannot carry a class colour. The boxes are
+    therefore left empty and each sample's dot takes the colour of its true
+    class, which also shows whether one class is driving the result.
+
+    Where `tests` is given, a bracket joins the combined intervention to each
+    of its parts and carries the paired McNemar p-value, so the claim that
+    doing both flips more than either alone is answered in the figure rather
+    than left to the eye.
+
+    results : DataFrame
+        The intervention table.
+    boxes : list of dict
+        One per box, with "label", "condition" and "strength".
+    tests : DataFrame or None
+        The table from intervention.compare_interventions.
+    combined_label : str or None
+        The label in `boxes` the brackets start from. Needed with `tests`.
+    flip_threshold : float
+        Probability of the correct class above which a sample counts as
+        flipped, for the counts under each box.
+    """
+    c = _INTERVENTION_COLOURS
+    results = results.copy()
+    results["p_after"] = np.where(results["target"] == 1, results["prob_new"],
+                                  1 - results["prob_new"])
+
+    per_box = {}
+    for box in boxes:
+        d = results[(results["condition"] == box["condition"])
+                    & np.isclose(results["strength"], box["strength"])]
+        if d.empty:
+            continue
+        # A control drawn many times gives one value per sample, its mean, so
+        # every box holds one point per sample and the boxes stay comparable.
+        per_box[box["label"]] = d.groupby(["class", "row"])[["p_after"]].mean().reset_index()
+    drawn = [box for box in boxes if box["label"] in per_box]
+    if not drawn:
+        print("No conditions to plot the distribution of.")
+        return None
+
+    n_brackets = 0 if tests is None else len(drawn) - 1
+    head = 0.1 + 0.075 * n_brackets         # room above the boxes for brackets
+    fig, ax = plt.subplots(figsize=(1.9 * len(drawn) + 1.6, 5.4 + 0.5 * n_brackets))
+
+    values, labels, dot_classes = [], [], []
+    for box in drawn:
+        part = per_box[box["label"]]
+        values.append(part["p_after"].to_numpy())
+        dot_classes.append(part["class"].to_numpy())
+        # Counted off the same line the figure draws, so the label is the
+        # number of dots above it.
+        flipped = int((part["p_after"] >= flip_threshold).sum())
+        labels.append(f"{box['label']}\n{flipped}/{len(part)} flipped")
+
+    positions = np.arange(len(values))
+    artists = ax.boxplot(values, positions=positions, widths=0.6, showfliers=False,
+                         patch_artist=True, medianprops=dict(color=c["ink"], linewidth=1.4),
+                         whiskerprops=dict(color=c["ink_2"], linewidth=1),
+                         capprops=dict(color=c["ink_2"], linewidth=1))
+    for patch in artists["boxes"]:
+        patch.set_facecolor("white")
+        patch.set_edgecolor(c["ink_2"])
+        patch.set_linewidth(1.0)
+    # The boxes rest on few samples, so every sample is drawn over them.
+    rng = np.random.default_rng(0)
+    for position, v, cls_of in zip(positions, values, dot_classes):
+        if not len(v):
+            continue
+        # Without class colours there is nothing for a dot to say that the box
+        # labels do not, so they all take one colour.
+        dot = ([_CLASS_COLOURS.get(name, c["selected"]) for name in cls_of]
+               if _CLASS_COLOURS else c["selected"])
+        ax.scatter(position + rng.uniform(-0.19, 0.19, len(v)), v, s=46, c=dot,
+                   alpha=0.8, edgecolors="white", linewidths=0.5, zorder=3)
+
+    ax.axhline(0.5, color=c["ink_2"], linewidth=1, linestyle=(0, (4, 3)))
+    ax.set_xticks(positions, labels, fontsize=9, color=c["ink"])
+    ax.set_ylim(-0.03, 1 + head)
+    ax.set_yticks(np.arange(0, 1.01, 0.25))
+    _percent_axis(ax.yaxis)
+    n_samples = max((len(v) for v in values), default=0)
+    ax.set_title(f"misclassified samples (n={n_samples})", fontsize=11,
+                 color=c["ink"], loc="left")
+    _style_intervention_axes(ax, grid_axis=None)
+    ax.set_ylabel("Classifier's probability of the correct class",
+                  fontsize=9, color=c["ink_2"])
+
+    if tests is not None and combined_label in per_box:
+        base = [box["label"] for box in drawn].index(combined_label)
+        level = 0
+        # Shortest span lowest, so the brackets nest instead of crossing.
+        for i, box in sorted(enumerate(drawn), key=lambda it: abs(it[0] - base)):
+            if box["label"] == combined_label:
+                continue
+            match = tests[(tests["class"] == POOLED)
+                          & (tests["comparison"] == f"{combined_label} vs {box['label']}")]
+            if match.empty:
+                continue
+            y = 1.02 + 0.075 * level
+            level += 1
+            lo, hi = sorted((base, i))
+            ax.plot([lo, lo, hi, hi], [y, y + 0.02, y + 0.02, y],
+                    color=c["ink_2"], linewidth=1, clip_on=False)
+            ax.text((lo + hi) / 2, y + 0.025, _p_stars(match["mcnemar_p_adj"].iloc[0]),
+                    ha="center", va="bottom", fontsize=8.5, color=c["ink"])
+
+    if _CLASS_COLOURS:
+        # Colour means true class here, not intervention, so say so.
+        handles = [plt.Line2D([], [], marker="o", linestyle="", markersize=8,
+                              color=colour, label=f"truly {name}")
+                   for name, colour in _CLASS_COLOURS.items()]
+        fig.legend(handles=handles, loc="lower center", frameon=False, fontsize=9,
+                   ncol=len(handles), bbox_to_anchor=(0.5, 0.0))
+        fig.tight_layout(rect=(0, 0.05, 1, 1))
+    else:
+        fig.tight_layout()
+    _save(fig, output_path)
     plt.close(fig)
     return fig
 
@@ -453,23 +740,34 @@ def plot_class_feature_activity(activity, class_names=None, output_path=None):
         1, 2, figsize=(11.0, 0.26 * top + 2.0), sharey=True,
         gridspec_kw={"width_ratios": [1.45, 1]})
 
-    ax.barh(y, counts["own"], height=0.7, color=c["selected"], label="Own class")
-    ax.barh(y, counts["other"], height=0.7, left=counts["own"], color=c["wrong"],
-            label="Opposite class")
+    # A segment is coloured by the class its features belong to: the sample's
+    # own class on the left, the other one on the right. Without class colours
+    # that is one colour per role, as before.
+    own_colours = [_mark_colour(cls, False, c["selected"]) for cls in classes]
+    other_colours = [_mark_colour(cls, True, c["wrong"]) for cls in classes]
 
-    for yi, own, other in zip(y, counts["own"], counts["other"]):
+    ax.barh(y, counts["own"], height=0.7, color=own_colours)
+    ax.barh(y, counts["other"], height=0.7, left=counts["own"], color=other_colours)
+
+    for yi, own, other, own_c, other_c in zip(
+            y, counts["own"], counts["other"], own_colours, other_colours):
         if own:
             ax.annotate(f"{int(own)}", (own / 2, yi), ha="center", va="center",
-                        fontsize=8.5, color="white")
+                        fontsize=8.5, color=_readable_ink(own_c))
         if other:
             ax.annotate(f"{int(other)}", (own + other / 2, yi), ha="center",
-                        va="center", fontsize=8.5, color="white")
+                        va="center", fontsize=8.5, color=_readable_ink(other_c))
 
     # Right: one dot per active feature, at its activation.
-    for is_own, colour in ((True, c["selected"]), (False, c["wrong"])):
+    row_class = dict(zip(counts["row"], classes))
+    for is_own, default in ((True, c["selected"]), (False, c["wrong"])):
         part = live[live["own"] == is_own]
-        ax2.plot(part["level"], [y_of[r] for r in part["row"]], "o", markersize=5,
-                 color=colour, alpha=0.65, markeredgewidth=0, zorder=3)
+        if part.empty:
+            continue
+        dot_colours = [_mark_colour(row_class[r], not is_own, default)
+                       for r in part["row"]]
+        ax2.scatter(part["level"], [y_of[r] for r in part["row"]], s=25,
+                    c=dot_colours, linewidths=0, zorder=3)
 
     for cls in pd.unique(classes):
         block = np.flatnonzero(classes == cls)
@@ -495,12 +793,21 @@ def plot_class_feature_activity(activity, class_names=None, output_path=None):
     _style_intervention_axes(ax2, grid_axis="x")
     ax2.spines["left"].set_visible(False)
 
+    if _CLASS_COLOURS:
+        # The segments mean the same thing in both blocks now, so name the
+        # classes rather than the roles.
+        handles = [Patch(facecolor=_CLASS_COLOURS[name], linewidth=0,
+                         label=f"{name} features")
+                   for name in _CLASS_COLOURS]
+    else:
+        handles = [Patch(facecolor=c["selected"], linewidth=0, label="Own class"),
+                   Patch(facecolor=c["wrong"], linewidth=0, label="Opposite class")]
+
     fh = 0.26 * top + 2.0
-    fig.legend(*ax.get_legend_handles_labels(), loc="lower center", ncol=2,
+    fig.legend(handles=handles, loc="lower center", ncol=len(handles),
                frameon=False, fontsize=9, bbox_to_anchor=(0.5, 0.0))
     fig.tight_layout(rect=(0, 0.42 / fh, 1, 1))
 
-    if output_path is not None:
-        fig.savefig(output_path, dpi=200, bbox_inches="tight")
+    _save(fig, output_path)
     plt.close(fig)
     return counts["row"].tolist()

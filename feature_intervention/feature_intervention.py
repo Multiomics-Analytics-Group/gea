@@ -80,6 +80,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from gea.gea import ShallowSAE  # noqa: E402
 from intervention import (  # noqa: E402
     class_feature_activity,
+    compare_interventions,
     discriminative_feature_table,
     feature_intervention,
     random_active_features,
@@ -90,8 +91,11 @@ from intervention import (  # noqa: E402
 from intervention_plots import (  # noqa: E402
     INTERVENTION_CONDITIONS,
     plot_class_feature_activity,
+    plot_intervention_distribution,
     plot_intervention_per_feature,
     plot_intervention_per_sample,
+    set_class_colours,
+    set_intervention_colours,
 )
 
 
@@ -141,13 +145,15 @@ def write_results(args, results, feature_labels, feature_rank, row_order=None):
             suppression=True,
             output_path=os.path.join(args.output_dir, "2_per_feature_remove.png"))
 
+    # class_role says whose features the panel moves, so that with --class_colours
+    # each row can take the colour of the class actually edited.
     panels = [{"condition": cond["set"], "random_condition": cond["set_random"],
-               "strength": args.plot_strength,
+               "strength": args.plot_strength, "class_role": "own",
                "title": f"Own-class features amplified ({args.plot_strength:g}× max)"}]
     if (df["condition"] == cond["suppress_set"]).any():
         panels.append({"condition": cond["suppress_set"],
                        "random_condition": cond["suppress_set_random"],
-                       "strength": 1.0, "colour": "wrong",
+                       "strength": 1.0, "colour": "wrong", "class_role": "opposite",
                        "title": "Opposite-class features removed"})
     if (df["condition"] == cond["both_set"]).any():
         panels.append({"condition": cond["both_set"],
@@ -156,7 +162,42 @@ def write_results(args, results, feature_labels, feature_rank, row_order=None):
                        "title": "Both together"})
     plot_intervention_per_sample(
         df, strength=args.plot_strength, panels=panels, row_order=row_order,
+        max_samples_per_class=args.max_samples_per_class,
         output_path=os.path.join(args.output_dir, "3_per_sample.png"))
+
+    # The same interventions as the per-sample figure, collapsed into one
+    # distribution each. No random arm: the question here is whether the
+    # combined edit beats its own parts, and the random controls for each
+    # intervention are in the figures above.
+    short = {cond["set"]: "Own amplified",
+             cond["suppress_set"]: "Opposite removed",
+             cond["both_set"]: "Both"}
+    boxes = [{"label": short[panel["condition"]], "condition": panel["condition"],
+              "strength": panel["strength"]} for panel in panels]
+    combined_label = next((b["label"] for b in boxes
+                           if b["condition"] == cond["both_set"]), None)
+
+    # The figure exists to compare the combined edit against its parts, so
+    # without a combined edit there is nothing for it to say.
+    if combined_label is None:
+        print("\nNo combined intervention to compare against; "
+              "skipping the distribution figure and its tests.")
+    else:
+        tests = compare_interventions(
+            df,
+            combined=(combined_label, cond["both_set"], args.plot_strength),
+            singles=[(b["label"], b["condition"], b["strength"]) for b in boxes
+                     if b["label"] != combined_label],
+            flip_threshold=args.probability_threshold)
+        if not tests.empty:
+            tests.to_csv(os.path.join(args.output_dir, "intervention_tests.csv"),
+                         index=False)
+            print("\n" + tests.round(4).to_string(index=False))
+
+        plot_intervention_distribution(
+            df, boxes=boxes, tests=tests, combined_label=combined_label,
+            flip_threshold=args.probability_threshold,
+            output_path=os.path.join(args.output_dir, "4_distribution.png"))
 
     print(f"\nResults and plots saved to: {args.output_dir}")
 
@@ -355,6 +396,14 @@ def main(args):
         raise ValueError("class_names must contain exactly two classes, including positive_label.")
     labels = sorted(class_names)
 
+    if args.class_colours:
+        unknown = set(args.class_colours) - set(class_names.values())
+        if unknown:
+            raise ValueError(f"class_colours names {sorted(unknown)}, which are not "
+                             f"class names ({sorted(class_names.values())}).")
+        set_class_colours(args.class_colours)
+    set_intervention_colours(random=args.random_colour, both=args.both_colour)
+
     os.makedirs(args.output_dir, exist_ok=True)
 
     # Data, SAE, training maxima, classifier
@@ -548,6 +597,22 @@ if __name__ == "__main__":
     parser.add_argument("--plot_strength", type=float, default=0.5,
                         help="Strength shown in the per-sample plot, and used to order the rows "
                              "of the per-feature plot (default: 0.5).")
+    parser.add_argument("--max_samples_per_class", type=int, default=10,
+                        help="Rows per true class in the per-sample figure (default: 10). "
+                             "Beyond that, half the rows go to the samples with the lowest "
+                             "probability of the correct class and half to the ones nearest "
+                             "the decision boundary. 0 shows every misclassified sample.")
+    parser.add_argument("--class_colours", type=json.loads, default=None,
+                        help='JSON mapping of class names to colours, e.g. '
+                             '\'{"insoluble": "#BADBC6", "soluble": "#CEAFE1"}\'. Each edited '
+                             'feature is then drawn in the colour of the class it belongs to and '
+                             'the legends name that class. Without this, edits to a sample\'s own '
+                             'class are blue and edits to the opposite class orange.')
+    parser.add_argument("--random_colour", default=None,
+                        help="Colour of the random-feature controls (default: grey).")
+    parser.add_argument("--both_colour", default=None,
+                        help="Colour of the panel that amplifies and removes together "
+                             "(default: crimson).")
     parser.add_argument("--device", default="cuda")
 
     main(parser.parse_args())
