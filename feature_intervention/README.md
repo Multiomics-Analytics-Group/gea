@@ -58,6 +58,8 @@ python feature_intervention/feature_intervention.py \
     --d_z 1200 --latent_multiplier 8 \
     --classifier_path classifier.pt \
     --class_names '{"0": "class_0", "1": "class_1"}' \
+    --class_colours '{"class_0": "#BADBC6", "class_1": "#CEAFE1"}' \
+    --max_samples_per_class 10 \
     --output_dir intervention_results
 ```
 
@@ -86,7 +88,10 @@ Other options: `--use_splits` (default `test`; e.g. `val test`), `--strengths`
 (random draws per control, default 20), `--min_active`, `--plot_strength`
 (which of `--strengths` the per-sample figure shows, default `0.5`),
 `--min_samples_per_feature` (leave features tested on too few samples out of
-the per-feature figures). Run with `--help` for all options.
+the per-feature figures), `--class_colours` (colour each edited feature by the
+class it belongs to, and name that class in the legends),
+`--max_samples_per_class` (rows per class in the per-sample figure, default 10,
+`0` for all). Run with `--help` for all options.
 
 ## Outputs
 
@@ -100,6 +105,8 @@ the per-feature figures). Run with `--help` for all options.
 | `1_per_feature_amplify.png` | Each own-class feature amplified on its own, one panel per strength, over its matched control |
 | `2_per_feature_remove.png` | Each opposite-class feature removed on its own, at 25 / 50 / 100% of its activation |
 | `3_per_sample.png` | Each misclassified sample's probability of its correct class: before, after a random set, and after amplification / removal / both |
+| `4_distribution.png` | The same probabilities as one distribution per intervention, with the test below |
+| `intervention_tests.csv` | Paired McNemar test of whether the combined edit flips more samples than each part alone |
 
 ## Files
 
