@@ -1,10 +1,12 @@
 import numpy as np
 import matplotlib.pyplot as plt
 from matplotlib.patches import FancyBboxPatch, Patch
-from matplotlib.colors import to_rgb
+from matplotlib.colors import to_rgb, LinearSegmentedColormap
 import pandas as pd
 import torch
 from scipy.stats import fisher_exact
+from scipy.cluster.hierarchy import linkage, leaves_list
+from scipy.spatial.distance import pdist
 import re
 from upsetplot import UpSet, from_contents
 from statsmodels.stats.multitest import multipletests
@@ -2445,3 +2447,1222 @@ def plot_hierarchy_decoder_umap(
     plt.close(fig)
 
     return table
+
+
+# ---------------------------------------------------------------------------
+# Feature overview
+#
+# Summaries of features that already carry an accepted annotation: how their
+# activation relates to the predicted class, to the annotated variables and to
+# the binary annotations. Computed over whichever samples are supplied, so the
+# sample set belongs in the figure labels.
+# ---------------------------------------------------------------------------
+
+def cliffs_delta(active_values, inactive_values):
+    """Rank-based effect size between two samples.
+
+    Returns +1 when every active value is the larger one, -1 when every one is
+    the smaller and 0 when the two samples are interleaved. Ties take average
+    ranks. NaN when either sample is empty.
+    """
+    active = np.asarray(active_values, dtype=float)
+    inactive = np.asarray(inactive_values, dtype=float)
+
+    active = active[np.isfinite(active)]
+    inactive = inactive[np.isfinite(inactive)]
+
+    n_active, n_inactive = len(active), len(inactive)
+
+    if n_active == 0 or n_inactive == 0:
+        return np.nan
+
+    ranks = pd.Series(
+        np.concatenate([active, inactive])
+    ).rank().to_numpy()
+
+    u = ranks[:n_active].sum() - n_active * (n_active + 1) / 2
+
+    return float(2 * u / (n_active * n_inactive) - 1)
+
+
+def rank_bins(values, n_bins, seed=0):
+    """Equal-sized bins from lowest to highest value, ties broken at random.
+
+    Annotations that are mostly one repeated value would otherwise be split by
+    each sample's position in the dataset, which can itself carry class
+    information.
+    """
+    values = np.asarray(values, dtype=float)
+
+    rng = np.random.default_rng(seed)
+    order = np.lexsort((rng.random(len(values)), values))
+
+    position = np.empty(len(values), dtype=int)
+    position[order] = np.arange(len(values))
+
+    return pd.qcut(position, n_bins, labels=False)
+
+
+def annotation_parents(hierarchy):
+    """Map every term in an annotation hierarchy to its parent term.
+
+    Top-level terms map to None. A term appearing in several places keeps the
+    first parent found.
+    """
+    parents = {}
+
+    def walk(tree, parent):
+        for name, children in tree.items():
+            parents.setdefault(name, parent)
+            walk(children, name)
+
+    walk(hierarchy or {}, None)
+
+    return parents
+
+
+def annotation_siblings(parents, term):
+    """Terms sharing a parent with `term`, excluding `term` itself."""
+    parent = parents.get(term)
+
+    if parent is None:
+        return []
+
+    return [
+        name for name, value in parents.items()
+        if value == parent and name != term
+    ]
+
+
+def accepted_annotation_variables(
+    feature_annotations,
+    variables,
+    class_names=None,
+    annotation_type="numeric",
+):
+    """Dataset variables each feature carries an accepted annotation for.
+
+    GEA names annotations after binarisation, so several annotations of one
+    feature ("LogP_Q4", "LogP_soluble") can refer to a single dataset variable.
+    They are collapsed here to the variable, keeping its best-scoring entry.
+
+    Parameters
+    ----------
+    feature_annotations : dict
+        Output of build_feature_annotations.
+
+    variables : iterable
+        Names of the dataset variables to keep, normally the continuous and
+        count annotations for `annotation_type="numeric"`.
+
+    class_names : dict, optional
+        Mapping of class labels to names, used to strip class-specific
+        suffixes.
+
+    annotation_type : str
+        Which of the stored annotation lists to read.
+
+    Returns
+    -------
+    pd.DataFrame
+        One row per feature and variable, with the annotation it came from,
+        its mean score and the direction the annotation implies (+1 higher
+        where the feature is active, -1 lower, NaN when undetermined).
+    """
+    known = set(variables)
+    rows = []
+
+    for feature, entries in feature_annotations.items():
+
+        for entry in entries.get(annotation_type, []):
+
+            if not entry.get("accepted", False):
+                continue
+
+            annotation = entry["annotation"]
+            variable = base_annotation_name(annotation, class_names)
+
+            if variable not in known:
+                continue
+
+            # Quartile annotations state their own direction; a correlation
+            # states it through its sign.
+            if str(annotation).endswith(("_Q4", "_>=5")):
+                direction = 1.0
+            elif str(annotation).endswith("_Q1"):
+                direction = -1.0
+            elif annotation_type == "numeric":
+                score = entry.get("validation_score", np.nan)
+                direction = (
+                    np.sign(score) if np.isfinite(score) else np.nan
+                )
+            else:
+                direction = np.nan
+
+            rows.append({
+                "feature": int(feature),
+                "variable": variable,
+                "annotation": annotation,
+                "annotation_type": annotation_type,
+                "direction": float(direction),
+                "score": float(entry.get("mean_score", np.nan)),
+            })
+
+    columns = [
+        "feature", "variable", "annotation", "annotation_type",
+        "direction", "score", "n_annotations",
+    ]
+
+    if not rows:
+        return pd.DataFrame(columns=columns)
+
+    frame = pd.DataFrame(rows).sort_values(
+        "score", ascending=False, kind="stable"
+    )
+
+    counts = frame.groupby(
+        ["feature", "variable"]
+    ).size().rename("n_annotations")
+
+    frame = frame.drop_duplicates(
+        ["feature", "variable"]
+    ).join(counts, on=["feature", "variable"])
+
+    return frame[columns].reset_index(drop=True)
+
+
+def feature_activity_table(
+    active,
+    prediction,
+    target,
+    splits=None,
+    positive_label=1,
+):
+    """How often each feature is active, and how that splits by class.
+
+    Parameters
+    ----------
+    active : pd.DataFrame
+        Boolean, samples by feature.
+
+    prediction : array-like
+        Predicted class label per sample.
+
+    target : array-like
+        True class label per sample.
+
+    splits : pd.Series, optional
+        Split name per sample. When given, the target lean is also reported
+        within each split, which separates samples the predictor was fitted on
+        from held-out ones.
+
+    positive_label : int
+        Class label treated as positive.
+
+    Returns
+    -------
+    pd.DataFrame
+        One row per feature: the number of samples it is active in, its share,
+        and the difference in that share between the positive and negative
+        class, measured once on the predicted class and once on the target.
+    """
+    prediction = np.asarray(prediction).reshape(-1)
+    target = np.asarray(target).reshape(-1)
+
+    if not (len(prediction) == len(target) == len(active)):
+        raise ValueError(
+            "active, prediction and target must cover the same samples: got "
+            f"{len(active)}, {len(prediction)} and {len(target)}."
+        )
+
+    def lean(mask, labels):
+        positive = labels == positive_label
+        if not positive.any() or positive.all():
+            return np.nan
+        return float(mask[positive].mean() - mask[~positive].mean())
+
+    rows = []
+
+    for feature in active.columns:
+
+        mask = active[feature].to_numpy(dtype=bool)
+
+        row = {
+            "feature": int(feature),
+            "n_samples": int(len(mask)),
+            "n_active": int(mask.sum()),
+            "share_active": float(mask.mean()),
+            "prediction_lean": lean(mask, prediction),
+            "target_lean": lean(mask, target),
+        }
+
+        if splits is not None:
+            for name in pd.unique(pd.Series(splits).dropna()):
+                in_split = np.asarray(splits) == name
+                row[f"target_lean_{name}"] = lean(
+                    mask[in_split], target[in_split]
+                )
+                row[f"n_{name}"] = int(in_split.sum())
+
+        rows.append(row)
+
+    table = pd.DataFrame(rows)
+    table["associated_class"] = np.where(
+        table["prediction_lean"] > 0, positive_label, 1 - positive_label
+    )
+
+    return table
+
+
+def annotation_effect_matrix(
+    active,
+    values,
+    annotation_variables,
+    parents=None,
+):
+    """Effect of each feature's activation on the variables it is annotated with.
+
+    Every cell is the Cliff's delta between the samples a feature is active in
+    and the remaining ones, for one variable. Columns cover the variables any
+    feature is annotated with, plus their siblings in the annotation hierarchy
+    so that a feature's own variable can be read against comparable ones.
+
+    Parameters
+    ----------
+    active : pd.DataFrame
+        Boolean, samples by feature.
+
+    values : pd.DataFrame
+        Numeric variable values, samples by variable, aligned with `active`.
+
+    annotation_variables : pd.DataFrame
+        Output of accepted_annotation_variables.
+
+    parents : dict, optional
+        Output of annotation_parents. Without it no sibling columns are added
+        and no specificity is reported.
+
+    Returns
+    -------
+    delta : pd.DataFrame
+        Cliff's delta, features by variable.
+
+    annotated : pd.DataFrame
+        Boolean of the same shape, True where GEA accepted an annotation.
+
+    summary : pd.DataFrame
+        Per feature: its strongest variable, that delta, and how far it stands
+        above the siblings of that variable.
+    """
+    features = sorted(annotation_variables["feature"].unique())
+    annotated_pairs = set(
+        zip(annotation_variables["feature"], annotation_variables["variable"])
+    )
+
+    # Columns: the annotated variables, plus their siblings for comparison.
+    wanted = list(dict.fromkeys(annotation_variables["variable"]))
+
+    if parents:
+        for variable in list(wanted):
+            for sibling in annotation_siblings(parents, variable):
+                if sibling not in wanted:
+                    wanted.append(sibling)
+
+    columns = [name for name in wanted if name in values.columns]
+
+    delta = pd.DataFrame(
+        np.nan, index=features, columns=columns, dtype=float
+    )
+
+    for feature in features:
+
+        mask = active[feature].to_numpy(dtype=bool)
+
+        if mask.all() or not mask.any():
+            continue
+
+        for variable in columns:
+            column = values[variable].to_numpy(dtype=float)
+            delta.loc[feature, variable] = cliffs_delta(
+                column[mask], column[~mask]
+            )
+
+    annotated = pd.DataFrame(
+        False, index=features, columns=columns, dtype=bool
+    )
+
+    for feature, variable in annotated_pairs:
+        if variable in annotated.columns:
+            annotated.loc[feature, variable] = True
+
+    rows = []
+
+    for feature in features:
+
+        row = delta.loc[feature]
+        strongest = row.abs().idxmax() if row.notna().any() else None
+
+        entry = {
+            "feature": int(feature),
+            "leading_variable": strongest,
+            "leading_delta": (
+                float(row[strongest]) if strongest is not None else np.nan
+            ),
+            "specificity_gap": np.nan,
+            "n_siblings": 0,
+        }
+
+        if strongest is not None and parents:
+            siblings = [
+                name for name in annotation_siblings(parents, strongest)
+                if name in row.index and np.isfinite(row[name])
+            ]
+            entry["n_siblings"] = len(siblings)
+
+            # Without siblings there is nothing to be specific against.
+            if siblings:
+                entry["specificity_gap"] = float(
+                    abs(row[strongest]) - row[siblings].abs().median()
+                )
+
+        rows.append(entry)
+
+    return delta, annotated, pd.DataFrame(rows)
+
+
+def annotation_bin_curves(
+    active,
+    values,
+    leading_variables,
+    prediction,
+    n_bins=10,
+    positive_label=1,
+    seed=0,
+):
+    """Activation and positive-class rate across bins of a variable.
+
+    Samples are split into equal-sized bins of the variable a feature leads on,
+    which shows whether the feature tracks the variable and whether the class
+    tracks it too.
+
+    Returns
+    -------
+    pd.DataFrame
+        One row per feature and bin, with the bin size, its median value, the
+        share of samples the feature is active in and the share predicted as
+        the positive class.
+    """
+    prediction = np.asarray(prediction).reshape(-1)
+    rows = []
+
+    for feature, variable in leading_variables.items():
+
+        if variable is None or variable not in values.columns:
+            continue
+
+        frame = pd.DataFrame({
+            "value": values[variable].to_numpy(dtype=float),
+            "active": active[feature].to_numpy(dtype=bool),
+            "positive": prediction == positive_label,
+        }).dropna()
+
+        if len(frame) < n_bins:
+            continue
+
+        bins = rank_bins(frame["value"].to_numpy(), n_bins, seed=seed)
+
+        grouped = frame.groupby(bins).agg(
+            n=("value", "size"),
+            median_value=("value", "median"),
+            active_rate=("active", "mean"),
+            positive_rate=("positive", "mean"),
+        ).reset_index(names="bin")
+
+        grouped.insert(0, "feature", int(feature))
+        grouped.insert(1, "variable", variable)
+
+        rows.append(grouped)
+
+    if not rows:
+        return pd.DataFrame(
+            columns=["feature", "variable", "bin", "n", "median_value",
+                     "active_rate", "positive_rate"]
+        )
+
+    return pd.concat(rows, ignore_index=True)
+
+
+def term_enrichment(
+    active,
+    terms,
+    min_term_samples=10,
+    max_odds=1e3,
+):
+    """Binary annotations over-represented among the samples a feature is active in.
+
+    A two-sided Fisher exact test per feature and term, on the table of active
+    against inactive samples by term present against absent, with
+    Benjamini-Hochberg correction across the terms of each feature.
+
+    Parameters
+    ----------
+    active : pd.DataFrame
+        Boolean, samples by feature.
+
+    terms : pd.DataFrame
+        Binary annotations, samples by term, aligned with `active`.
+
+    min_term_samples : int
+        Terms carried by fewer samples than this are skipped.
+
+    max_odds : float
+        Odds ratios are clipped to this before taking the log, so that empty
+        cells do not produce infinite values.
+
+    Returns
+    -------
+    pd.DataFrame
+        One row per feature and term that was tested.
+    """
+    if terms.shape[1] == 0:
+        return pd.DataFrame(
+            columns=["feature", "term", "n_active_with_term", "n_with_term",
+                     "share_active_with_term", "share_inactive_with_term",
+                     "odds_ratio", "log2_odds", "p_value", "q_value"]
+        )
+
+    present = terms.to_numpy() > 0
+    totals = present.sum(axis=0)
+    testable = np.flatnonzero(totals >= min_term_samples)
+    term_names = list(terms.columns)
+
+    rows = []
+
+    for feature in active.columns:
+
+        mask = active[feature].to_numpy(dtype=bool)
+        n_active, n_inactive = int(mask.sum()), int((~mask).sum())
+
+        if n_active == 0 or n_inactive == 0:
+            continue
+
+        results = []
+
+        for index in testable:
+            column = present[:, index]
+
+            a = int((column & mask).sum())
+            b = n_active - a
+            c = int((column & ~mask).sum())
+            d = n_inactive - c
+
+            odds, p_value = fisher_exact([[a, b], [c, d]])
+
+            results.append({
+                "feature": int(feature),
+                "term": term_names[index],
+                "n_active_with_term": a,
+                "n_with_term": int(a + c),
+                "share_active_with_term": a / n_active,
+                "share_inactive_with_term": c / n_inactive,
+                "odds_ratio": float(odds),
+                "log2_odds": float(
+                    np.log2(np.clip(odds, 1 / max_odds, max_odds))
+                ),
+                "p_value": float(p_value),
+            })
+
+        if not results:
+            continue
+
+        frame = pd.DataFrame(results)
+        frame["q_value"] = multipletests(
+            frame["p_value"], method="fdr_bh"
+        )[1]
+
+        rows.append(frame.sort_values("p_value", kind="stable"))
+
+    if not rows:
+        return pd.DataFrame(
+            columns=["feature", "term", "n_active_with_term", "n_with_term",
+                     "share_active_with_term", "share_inactive_with_term",
+                     "odds_ratio", "log2_odds", "p_value", "q_value"]
+        )
+
+    return pd.concat(rows, ignore_index=True)
+
+
+# ---------------------------------------------------------------------------
+# Feature overview figures
+# ---------------------------------------------------------------------------
+
+_OVERVIEW_POSITIVE = "#d93025"
+_OVERVIEW_NEGATIVE = "#2a78d6"
+_OVERVIEW_NEUTRAL = "#a9a8a2"
+_OVERVIEW_LOW = "#e08214"
+_OVERVIEW_HIGH = "#7a3fa0"
+_OVERVIEW_GRID = "#e4e3df"
+
+_OVERVIEW_DIVERGING = LinearSegmentedColormap.from_list(
+    "gea_overview",
+    [_OVERVIEW_LOW, "#fdd9a8", "#f7f7f7", "#d5c8e3", _OVERVIEW_HIGH],
+)
+_OVERVIEW_DIVERGING.set_bad("#ffffff")
+
+# One marker per split, so an overlay says which samples it came from.
+_OVERVIEW_MARKERS = {"train": "o", "val": "^", "validation": "^", "test": "D"}
+
+
+def _overview_style(ax):
+    ax.set_facecolor("white")
+    for side in ("top", "right"):
+        ax.spines[side].set_visible(False)
+    for side in ("left", "bottom"):
+        ax.spines[side].set_color(_OVERVIEW_GRID)
+    ax.tick_params(colors=_HIERARCHY_INK_2, labelsize=9, length=3)
+    ax.grid(False)
+
+
+def _overview_colorbar(ax, fig, inches=1.05, thickness=0.16):
+    """A colorbar slot under `ax`, a fixed distance down however tall it is.
+
+    Taking the space from the axes itself would misalign its rows with the
+    neighbouring panels.
+    """
+    return ax.inset_axes([0.0, -inches / fig.get_figheight(), 1.0,
+                          thickness / fig.get_figheight()])
+
+
+def _overview_label_drop(labels, fontsize=8, rotated=True):
+    """Inches to clear below an axis carrying `labels` as tick labels.
+
+    Rotated labels are as tall as they are long, so a fixed gap that suits
+    short names leaves a colorbar sitting on top of longer ones.
+    """
+    longest = max((len(str(label)) for label in labels), default=0)
+    extent = longest * fontsize * 0.0088 if rotated else fontsize * 0.018
+    return 0.95 + extent
+
+
+def _overview_label(feature, associated_class, class_names=None):
+    """Feature identifier followed by the class its activation leans towards."""
+    name = associated_class
+
+    if class_names:
+        name = class_names.get(
+            int(associated_class),
+            class_names.get(associated_class, associated_class),
+        )
+
+    return f"F{int(feature)} ({name})"
+
+
+def _overview_sample_note(n_samples):
+    return f"of {int(n_samples):,}"
+
+
+def select_overview_features(
+    activity,
+    top_k=20,
+    min_active=20,
+    min_share=0.01,
+    rank_by="prediction_lean",
+):
+    """Features worth putting in an overview figure.
+
+    Features active in very few samples are dropped first, since a handful of
+    samples can produce a large effect size on any variable. The rest are
+    ranked by `rank_by` in absolute value and the strongest `top_k` kept.
+
+    Parameters
+    ----------
+    activity : pd.DataFrame
+        Output of feature_activity_table, optionally merged with the
+        per-feature summary of annotation_effect_matrix.
+
+    top_k : int or None
+        Number of features to keep. None keeps all of them.
+
+    min_active : int
+        Minimum number of samples a feature must be active in.
+
+    min_share : float
+        Minimum share of samples a feature must be active in.
+
+    rank_by : str
+        Column ranked in absolute value.
+
+    Returns
+    -------
+    pd.DataFrame
+        The selected rows, strongest first.
+    """
+    if rank_by not in activity.columns:
+        raise ValueError(
+            f"rank_by={rank_by!r} is not a column of the activity table; "
+            f"available: {sorted(activity.columns)}"
+        )
+
+    kept = activity[
+        (activity["n_active"] >= min_active)
+        & (activity["share_active"] >= min_share)
+    ]
+
+    order = kept[rank_by].abs().sort_values(
+        ascending=False, kind="stable"
+    ).index
+
+    kept = kept.reindex(order)
+
+    if top_k is not None:
+        kept = kept.head(top_k)
+
+    return kept.reset_index(drop=True)
+
+
+def plot_feature_overview(
+    features,
+    output_path=None,
+    class_names=None,
+    title=None,
+):
+    """Which class each feature leans towards, and how many samples it covers.
+
+    The bars measure the lean on the predicted class. Markers add the same
+    lean measured on the target, once per split, so that samples the predictor
+    was fitted on can be told apart from held-out ones.
+    """
+    d = features.sort_values(
+        "prediction_lean", ascending=False, kind="stable"
+    ).reset_index(drop=True)
+
+    if d.empty:
+        return False
+
+    y = np.arange(len(d))
+    n_samples = int(d["n_samples"].iloc[0])
+
+    split_columns = [
+        column for column in d.columns
+        if column.startswith("target_lean_")
+        and d[column].notna().any()
+    ]
+
+    fig = plt.figure(figsize=(10.4, 0.46 * len(d) + 3.0))
+    grid = fig.add_gridspec(1, 2, width_ratios=[2.9, 1.0], wspace=0.28)
+    axes = [fig.add_subplot(grid[0, i]) for i in range(2)]
+
+    colours = [
+        _OVERVIEW_POSITIVE if value > 0 else _OVERVIEW_NEGATIVE
+        for value in d["prediction_lean"]
+    ]
+    axes[0].barh(y, d["prediction_lean"], color=colours, height=0.62, zorder=3)
+    axes[0].axvline(0, color=_HIERARCHY_INK_2, linewidth=1)
+
+    handles = [plt.Rectangle((0, 0), 1, 1, color=_HIERARCHY_INK_2,
+                             label="predicted class, all samples")]
+
+    for column in split_columns:
+        split = column[len("target_lean_"):]
+        marker = _OVERVIEW_MARKERS.get(split, "s")
+
+        axes[0].scatter(
+            d[column], y, s=42, marker=marker, facecolors="white",
+            linewidths=1.5, zorder=4,
+            edgecolors=[
+                _OVERVIEW_POSITIVE if value > 0 else _OVERVIEW_NEGATIVE
+                for value in d[column]
+            ],
+        )
+        handles.append(plt.Line2D(
+            [], [], marker=marker, markersize=7, linestyle="none",
+            markerfacecolor="white", markeredgecolor=_HIERARCHY_INK_2,
+            markeredgewidth=1.5, label=f"true class, {split} only",
+        ))
+
+    limit = 1.15 * max(
+        abs(d[column]).max()
+        for column in ["prediction_lean"] + split_columns
+    )
+    axes[0].set_xlim(-limit, limit)
+    axes[0].set_yticks(y)
+    axes[0].set_yticklabels(
+        [_overview_label(f, c, class_names)
+         for f, c in zip(d["feature"], d["associated_class"])],
+        fontsize=9, color=_HIERARCHY_INK,
+    )
+    axes[0].set_xlabel(
+        f"class lean\n(% active in one class − the other, of {n_samples:,})",
+        color=_HIERARCHY_INK,
+    )
+    # Above the panel: bars run both ways and the markers can land anywhere,
+    # so any in-axes corner risks covering a data point.
+    axes[0].legend(
+        handles=handles, frameon=False, fontsize=8.5,
+        labelcolor=_HIERARCHY_INK, loc="lower left",
+        bbox_to_anchor=(0.0, 1.0), ncol=2, columnspacing=1.6,
+        handletextpad=0.6, borderpad=0.0,
+    )
+
+    axes[1].barh(y, d["n_active"], color=_OVERVIEW_NEUTRAL, height=0.62,
+                 zorder=3)
+    axes[1].set_xlim(0, 1.3 * d["n_active"].max())
+    axes[1].set_xlabel(
+        f"samples where active\n({_overview_sample_note(n_samples)})",
+        color=_HIERARCHY_INK,
+    )
+    for position, value in zip(y, d["n_active"]):
+        axes[1].text(value * 1.06, position, f"{value:,}", va="center",
+                     fontsize=8, color=_HIERARCHY_INK_2)
+
+    for ax in axes:
+        ax.set_ylim(-0.6, len(d) - 0.4)
+        ax.invert_yaxis()
+        _overview_style(ax)
+    axes[1].set_yticks(y)
+    axes[1].set_yticklabels([])
+
+    if title:
+        fig.suptitle(title, fontsize=12, color=_HIERARCHY_INK, x=0.01,
+                     ha="left")
+
+    if output_path is not None:
+        fig.savefig(output_path, dpi=200, bbox_inches="tight")
+    plt.close(fig)
+
+    return True
+
+
+def plot_annotation_specificity(
+    features,
+    delta,
+    annotated,
+    output_path=None,
+    class_names=None,
+    parents=None,
+    max_columns=40,
+    show_values=True,
+    title=None,
+):
+    """Whether a feature separates one annotated variable or a whole group.
+
+    Each cell is the effect of the feature's activation on one variable. Boxed
+    cells are the variables GEA accepted an annotation for, so agreement
+    between what GEA named and what the values show can be read directly. The
+    bar reports how far the strongest variable stands above its siblings in
+    the annotation hierarchy, and stays empty where it has none.
+    """
+    d = features[features["feature"].isin(delta.index)]
+
+    if d.empty or delta.shape[1] == 0:
+        return False
+
+    d = d.sort_values(
+        "specificity_gap", ascending=False, kind="stable", na_position="last"
+    ).reset_index(drop=True)
+
+    rows = list(d["feature"])
+
+    # Keep the columns these features actually say something about.
+    strength = delta.loc[rows].abs().max(axis=0)
+    columns = list(
+        strength.sort_values(ascending=False, kind="stable")
+        .head(max_columns).index
+    )
+
+    # Group the columns under their parent term, strongest group first, so
+    # that a variable sits next to the ones it is compared against.
+    def group_of(name):
+        return (parents or {}).get(name) or ""
+
+    group_strength = {}
+    for name in columns:
+        group = group_of(name)
+        group_strength[group] = max(
+            group_strength.get(group, 0.0), float(strength[name])
+        )
+
+    columns = sorted(
+        columns,
+        key=lambda name: (
+            -group_strength[group_of(name)], group_of(name),
+            -float(strength[name]),
+        ),
+    )
+
+    matrix = np.ma.masked_invalid(
+        delta.loc[rows, columns].to_numpy(dtype=float)
+    )
+    y = np.arange(len(rows))
+    n_samples = int(d["n_samples"].iloc[0])
+
+    # Without a hierarchy no variable has siblings, so the specificity panel
+    # would be an empty axis.
+    gaps = d["specificity_gap"].to_numpy(dtype=float)
+    show_specificity = bool(np.isfinite(gaps).any())
+
+    width = max(7.0, 0.42 * len(columns) + (5.2 if show_specificity else 2.6))
+    fig = plt.figure(figsize=(width, 0.46 * len(rows) + 4.0))
+
+    if show_specificity:
+        grid = fig.add_gridspec(1, 2, width_ratios=[3.4, 1.0], wspace=0.07)
+        axes = [fig.add_subplot(grid[0, i]) for i in range(2)]
+    else:
+        axes = [fig.add_subplot(fig.add_gridspec(1, 1)[0, 0])]
+
+    mesh = axes[0].pcolormesh(
+        np.arange(len(columns) + 1) - 0.5,
+        np.arange(len(rows) + 1) - 0.5,
+        matrix, cmap=_OVERVIEW_DIVERGING, vmin=-1, vmax=1,
+        edgecolors="white", linewidth=0.8,
+    )
+
+    if show_values and len(columns) <= 24:
+        for row in range(matrix.shape[0]):
+            for column in range(matrix.shape[1]):
+                if not matrix.mask[row, column]:
+                    axes[0].text(column, row, f"{matrix[row, column]:+.2f}",
+                                 ha="center", va="center", fontsize=6,
+                                 color=_HIERARCHY_INK)
+
+    for row, feature in enumerate(rows):
+        for column, variable in enumerate(columns):
+            if bool(annotated.loc[feature, variable]):
+                axes[0].add_patch(plt.Rectangle(
+                    (column - 0.5, row - 0.5), 1, 1, fill=False,
+                    edgecolor=_HIERARCHY_INK, linewidth=1.6, zorder=4,
+                ))
+
+    tick_labels = [
+        name if len(name) <= 34 else name[:31] + "..." for name in columns
+    ]
+    axes[0].set_xticks(np.arange(len(columns)))
+    axes[0].set_xticklabels(
+        tick_labels, fontsize=8, color=_HIERARCHY_INK, rotation=90,
+    )
+    axes[0].set_yticks(y)
+    axes[0].set_yticklabels(
+        [_overview_label(f, c, class_names)
+         for f, c in zip(d["feature"], d["associated_class"])],
+        fontsize=9, color=_HIERARCHY_INK,
+    )
+    axes[0].set_xlabel(
+        "annotated variable (box = annotation GEA accepted)",
+        color=_HIERARCHY_INK, labelpad=10,
+    )
+
+    drop = _overview_label_drop(tick_labels) + 0.5
+    bar = fig.colorbar(mesh, cax=_overview_colorbar(axes[0], fig, inches=drop),
+                       orientation="horizontal")
+    bar.set_label(
+        "Cliff's delta\n(−1 all lower, +1 all higher where active, "
+        f"of {n_samples:,})",
+        fontsize=8.5, color=_HIERARCHY_INK,
+    )
+    bar.ax.tick_params(labelsize=8, colors=_HIERARCHY_INK_2)
+    bar.outline.set_visible(False)
+
+    if show_specificity:
+        axes[1].barh(y, np.nan_to_num(gaps), color=_OVERVIEW_NEUTRAL,
+                     height=0.62, zorder=3)
+        finite = gaps[np.isfinite(gaps)]
+        axes[1].set_xlim(0, max(0.1, 1.28 * finite.max()))
+        axes[1].set_xlabel(
+            "specificity\n(|delta| gap to the variable's siblings)",
+            color=_HIERARCHY_INK,
+        )
+
+        for position, value in zip(y, gaps):
+            if np.isfinite(value):
+                axes[1].text(value + 0.02 * axes[1].get_xlim()[1], position,
+                             f"{value:+.2f}", va="center", fontsize=8,
+                             color=_HIERARCHY_INK_2)
+            else:
+                axes[1].text(0.02 * axes[1].get_xlim()[1], position,
+                             "no siblings", va="center", fontsize=7.5,
+                             color=_HIERARCHY_INK_2, style="italic")
+
+    for ax in axes:
+        ax.set_ylim(-0.6, len(rows) - 0.4)
+        ax.invert_yaxis()
+        _overview_style(ax)
+
+    if show_specificity:
+        axes[1].set_yticks(y)
+        axes[1].set_yticklabels([])
+
+    if title:
+        fig.suptitle(title, fontsize=12, color=_HIERARCHY_INK, x=0.01,
+                     ha="left")
+
+    if output_path is not None:
+        fig.savefig(output_path, dpi=200, bbox_inches="tight")
+    plt.close(fig)
+
+    return True
+
+
+def plot_annotation_bins(
+    features,
+    curves,
+    output_path=None,
+    class_names=None,
+    positive_label=1,
+    n_columns=5,
+    title=None,
+):
+    """Activation and class rate across bins of each feature's leading variable.
+
+    A feature that encodes its variable rises or falls steadily across the
+    bins. Comparing that against the class rate shows whether the variable
+    carries the class as well.
+    """
+    d = features[features["feature"].isin(curves["feature"])]
+
+    if d.empty:
+        return False
+
+    d = d.sort_values(
+        "prediction_lean", ascending=False, kind="stable"
+    ).reset_index(drop=True)
+
+    positive_name = (
+        class_names.get(int(positive_label), positive_label)
+        if class_names else positive_label
+    )
+    n_samples = int(d["n_samples"].iloc[0])
+
+    n_rows = int(np.ceil((len(d) + 1) / n_columns))
+    fig, axes = plt.subplots(
+        n_rows, n_columns,
+        figsize=(2.6 * n_columns, 2.5 * n_rows + 1.0),
+        sharex=True, sharey=True,
+    )
+    axes = np.atleast_1d(axes).ravel()
+
+    for ax, (_, row) in zip(axes, d.iterrows()):
+        curve = curves[curves["feature"] == row["feature"]].sort_values("bin")
+        x = np.arange(len(curve))
+
+        base_rate = curve["positive_rate"].mean()
+        ax.plot([x[0], x[-1]], [100 * base_rate] * 2, color=_HIERARCHY_INK_2,
+                linewidth=1, linestyle=(0, (4, 3)), zorder=1)
+        ax.plot(x, 100 * curve["active_rate"], marker="o", markersize=3.5,
+                color=_OVERVIEW_HIGH, linewidth=1.8, zorder=3)
+        ax.plot(x, 100 * curve["positive_rate"], marker="s", markersize=3.5,
+                color=_OVERVIEW_POSITIVE, linewidth=1.8, zorder=3)
+
+        variable = str(curve["variable"].iloc[0])
+        ax.text(
+            0.03, 0.97,
+            f"{_overview_label(row['feature'], row['associated_class'], class_names)}\n"
+            f"{variable if len(variable) <= 30 else variable[:27] + '...'}",
+            transform=ax.transAxes, va="top", fontsize=8.5,
+            color=_HIERARCHY_INK,
+        )
+        ax.set_xticks(x[::3])
+        ax.set_xticklabels(x[::3] + 1, fontsize=8)
+        ax.set_ylim(0, 100)
+        _overview_style(ax)
+
+    # The last row is rarely full, so label the lowest panel of each column.
+    for column in range(n_columns):
+        used = list(range(column, len(d), n_columns))
+        if used:
+            axes[used[-1]].tick_params(labelbottom=True)
+
+    spare = axes[len(d)]
+    spare.axis("off")
+    spare.legend(handles=[
+        plt.Line2D([], [], color=_OVERVIEW_HIGH, marker="o", markersize=4,
+                   linewidth=1.8, label="feature active"),
+        plt.Line2D([], [], color=_OVERVIEW_POSITIVE, marker="s", markersize=4,
+                   linewidth=1.8, label=f"predicted {positive_name}"),
+        plt.Line2D([], [], color=_HIERARCHY_INK_2, linewidth=1,
+                   linestyle=(0, (4, 3)), label="base rate"),
+    ], frameon=False, fontsize=8.5, labelcolor=_HIERARCHY_INK,
+        loc="upper left")
+
+    for ax in axes[len(d) + 1:]:
+        ax.axis("off")
+
+    fig.supxlabel(
+        f"variable bin (1 = lowest, {curves['bin'].max() + 1} = highest, "
+        f"of {n_samples:,})",
+        color=_HIERARCHY_INK, fontsize=10,
+    )
+    fig.supylabel("% of samples in the bin", color=_HIERARCHY_INK, fontsize=10)
+
+    if title:
+        fig.suptitle(title, fontsize=12, color=_HIERARCHY_INK, x=0.01,
+                     ha="left")
+
+    fig.tight_layout()
+
+    if output_path is not None:
+        fig.savefig(output_path, dpi=200, bbox_inches="tight")
+    plt.close(fig)
+
+    return True
+
+
+def cluster_order(matrix, metric="correlation"):
+    """Row order placing rows with similar values next to each other.
+
+    Missing values count as no effect. Falls back to the given order when the
+    rows cannot be compared, which happens when one of them is constant.
+    """
+    filled = np.nan_to_num(np.asarray(matrix, dtype=float))
+
+    if len(filled) < 3:
+        return np.arange(len(filled))
+
+    distances = pdist(filled, metric)
+
+    if not np.isfinite(distances).all():
+        distances = pdist(filled, "euclidean")
+
+    if not np.isfinite(distances).all():
+        return np.arange(len(filled))
+
+    return leaves_list(linkage(distances, "average"))
+
+
+def plot_term_heatmap(
+    features,
+    enrichment,
+    output_path=None,
+    class_names=None,
+    positive_label=1,
+    max_q=0.05,
+    per_feature=4,
+    max_terms=26,
+    cluster_terms=True,
+    title=None,
+):
+    """Binary annotations over-represented among each feature's active samples.
+
+    Terms are picked a few at a time from every feature in turn, so that each
+    feature contributes rows rather than the strongest one filling the figure.
+    They are then ordered by similarity, which groups terms the features
+    respond to in the same way. Features keep their class-lean order, so the
+    columns line up with the strip above and with the other overview figures.
+    """
+    d = features.sort_values(
+        "prediction_lean", ascending=False, kind="stable"
+    ).reset_index(drop=True)
+
+    hits = enrichment[
+        (enrichment["q_value"] <= max_q)
+        & (enrichment["feature"].isin(d["feature"]))
+    ]
+
+    if hits.empty or d.empty:
+        return False
+
+    ranked = {
+        int(feature): list(
+            hits[hits["feature"] == feature]
+            .sort_values("q_value", kind="stable")
+            .head(per_feature)["term"]
+        )
+        for feature in d["feature"]
+    }
+
+    chosen, seen = [], set()
+    for rank in range(per_feature):
+        for feature in d["feature"]:
+            terms = ranked[int(feature)]
+            if rank < len(terms) and terms[rank] not in seen:
+                seen.add(terms[rank])
+                chosen.append(terms[rank])
+    chosen = chosen[:max_terms]
+
+    if not chosen:
+        return False
+
+    table = (
+        hits.pivot_table(index="term", columns="feature", values="log2_odds")
+        .reindex(index=chosen, columns=d["feature"])
+    )
+
+    if cluster_terms:
+        table = table.iloc[cluster_order(table.to_numpy(dtype=float))]
+        chosen = list(table.index)
+
+    matrix = np.ma.masked_invalid(table.to_numpy(dtype=float))
+
+    # Clipped: a few very large odds ratios would wash out every ordinary cell.
+    limit = float(
+        np.nanpercentile(np.abs(table.to_numpy(dtype=float)), 95)
+    ) or 1.0
+
+    n_samples = int(d["n_samples"].iloc[0])
+    x = np.arange(len(d))
+
+    fig, (strip, ax) = plt.subplots(
+        2, 1,
+        figsize=(0.62 * len(d) + 5.4, 0.36 * len(chosen) + 4.2),
+        sharex=True,
+        gridspec_kw={"height_ratios": [1, 0.34 * len(chosen)], "hspace": 0.06},
+    )
+
+    strip.bar(
+        x, d["prediction_lean"], width=0.62, zorder=3,
+        color=[_OVERVIEW_POSITIVE if value > 0 else _OVERVIEW_NEGATIVE
+               for value in d["prediction_lean"]],
+    )
+    strip.axhline(0, color=_HIERARCHY_INK_2, linewidth=1)
+    positive_name = (
+        class_names.get(int(positive_label), positive_label)
+        if class_names else positive_label
+    )
+    strip.set_ylabel(f"class lean\n(+ {positive_name})", fontsize=8.5,
+                     color=_HIERARCHY_INK)
+    strip.tick_params(labelsize=8)
+    _overview_style(strip)
+
+    mesh = ax.pcolormesh(
+        np.arange(len(d) + 1) - 0.5,
+        np.arange(len(chosen) + 1) - 0.5,
+        matrix, cmap=_OVERVIEW_DIVERGING, vmin=-limit, vmax=limit,
+        edgecolors=_OVERVIEW_GRID, linewidth=1.0,
+    )
+    feature_labels = [
+        _overview_label(f, c, class_names)
+        for f, c in zip(d["feature"], d["associated_class"])
+    ]
+    ax.set_xticks(x)
+    ax.set_xticklabels(
+        feature_labels, fontsize=9, color=_HIERARCHY_INK, rotation=45,
+        ha="right",
+    )
+    ax.set_yticks(np.arange(len(chosen)))
+    ax.set_yticklabels(
+        [term if len(term) <= 46 else term[:43] + "..." for term in chosen],
+        fontsize=8.5, color=_HIERARCHY_INK,
+    )
+    ax.invert_yaxis()
+    _overview_style(ax)
+
+    # Labels rotated 45 degrees drop by roughly their length over root two.
+    drop = 0.95 + max(len(label) for label in feature_labels) * 0.052
+    bar = fig.colorbar(mesh, cax=_overview_colorbar(ax, fig, inches=drop),
+                       extend="both", orientation="horizontal")
+    bar.set_label(
+        "log2 odds ratio (active vs inactive; blank = not significant, "
+        f"{_overview_sample_note(n_samples)})",
+        fontsize=8.5, color=_HIERARCHY_INK,
+    )
+    bar.ax.tick_params(labelsize=8, colors=_HIERARCHY_INK_2)
+    bar.outline.set_visible(False)
+
+    if title:
+        fig.suptitle(title, fontsize=12, color=_HIERARCHY_INK, x=0.01,
+                     ha="left")
+
+    if output_path is not None:
+        fig.savefig(output_path, dpi=200, bbox_inches="tight")
+    plt.close(fig)
+
+    return True
