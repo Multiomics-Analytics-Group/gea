@@ -29,7 +29,8 @@ The control undergoes the same operation as the condition it controls for.
 
 ## Requirements
 
-- **Graph-level embeddings** (one embedding per sample) and **binary classification**.
+- **One embedding per sample, and a row-wise prediction head**: the head must
+  map each embedding to that sample's prediction on its own. **Binary classification.**
 - The four GEA workflow scripts already run, in this order, on the same
   embeddings `.npz`: `train_sae.py`, `gea_pipeline.py`,
   `sae_annotation_association.py` and `interpretation_plots.py`. The
