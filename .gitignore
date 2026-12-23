@@ -99,3 +99,6 @@ results/*
 
 # Molecules dictionary
 dict/*
+
+# Legacy
+docs/tutorial/data/legacy/*
